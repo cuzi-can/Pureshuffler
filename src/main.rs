@@ -28,13 +28,17 @@
 //! dot) are not searched. Before anything is shuffled every video is checked;
 //! if some cannot be read, nothing is shuffled and a text file listing all of
 //! them is written to the output folder, so they can be fixed in one go instead
-//! of one at a time.
+//! of one at a time. The same kind of list (`<folder name>_files_to_fix.txt`) is
+//! written when a later step fails because of particular videos: FFmpeg cannot
+//! convert them, some have sound and some do not, or a file turns out to be
+//! damaged while the videos are joined and shuffled.
 //!
 //! Videos in a folder that are smaller than 1920x1080 are first placed, at their
 //! own size and without any upscaling, in the middle of a 1920x1080 black frame
 //! (the one place where a video is re-encoded: it needs FFmpeg), so the picture
 //! size never changes inside the result and a player does not start the picture
-//! over at a join.
+//! over at a join. Videos a player has to turn (filmed upright on a phone) are
+//! placed upright in that frame as well, unless all videos are turned alike.
 //!
 //! Chunks are cut only at keyframes, so their real length follows the video's
 //! keyframe spacing; the cut closest to the asked length is used, and the real
@@ -61,7 +65,9 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{self, Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type BoxError = Box<dyn Error>;
 type AppResult<T> = std::result::Result<T, BoxError>;
@@ -75,12 +81,85 @@ thread_local! {
 }
 
 fn report(note: String) {
-    REPORT.with(|list| list.borrow_mut().push(note));
+    REPORT.with(|list| {
+        let mut list = list.borrow_mut();
+        if !list.contains(&note) {
+            list.push(note);
+        }
+    });
 }
 
 fn take_report() -> Vec<String> {
     REPORT.with(|list| std::mem::take(&mut *list.borrow_mut()))
 }
+
+/// The link between a run and whoever started it: what the run is doing right
+/// now, and the wish to stop it. The window keeps one end, the thread that does
+/// the work the other.
+#[derive(Default)]
+struct Job {
+    cancel: AtomicBool,
+    progress: Mutex<String>,
+}
+
+impl Job {
+    #[allow(dead_code)] // only the Windows window can cancel a run
+    fn cancel(&self) {
+        self.cancel.store(true, AtomicOrdering::Relaxed);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(AtomicOrdering::Relaxed)
+    }
+
+    #[allow(dead_code)] // only shown by the Windows window
+    fn progress(&self) -> String {
+        self.progress.lock().map(|text| text.clone()).unwrap_or_default()
+    }
+}
+
+thread_local! {
+    /// The job this thread is working on.
+    static JOB: std::cell::RefCell<Arc<Job>> = std::cell::RefCell::new(Arc::default());
+}
+
+#[allow(dead_code)] // the command-line version keeps the default job
+fn set_job(job: Arc<Job>) {
+    JOB.with(|current| *current.borrow_mut() = job);
+}
+
+fn set_progress(text: String) {
+    JOB.with(|job| {
+        if let Ok(mut progress) = job.borrow().progress.lock() {
+            *progress = text;
+        }
+    });
+}
+
+fn is_cancelled() -> bool {
+    JOB.with(|job| job.borrow().is_cancelled())
+}
+
+/// Called in every long loop: stops the run with `Cancelled` once asked to.
+fn check_cancelled() -> AppResult<()> {
+    if is_cancelled() {
+        Err(BoxError::from(Cancelled))
+    } else {
+        Ok(())
+    }
+}
+
+/// The error of a run that was stopped on purpose.
+#[derive(Debug)]
+struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cancelled.")
+    }
+}
+
+impl Error for Cancelled {}
 
 const CORRUPT: &str = "This file is damaged or uses an MP4 layout this tool does not support.";
 const MAX_SAMPLES: usize = 50_000_000;
@@ -103,12 +182,15 @@ is then shuffled. Videos smaller than 1920x1080 are first placed, at their own
 size (no upscaling), in the middle of a 1920x1080 black frame (this re-encodes
 them and needs FFmpeg: ffmpeg.exe next to this program, or on the PATH),
 because a player starts the picture over every time the picture size changes.
-Use --keep-sizes to skip that.
+Videos filmed upright are placed upright in that frame too, unless all of them
+are turned the same way and equally big. Use --keep-sizes to skip that.
 
 Folders marked Hidden in Windows (and folders whose name starts with a dot) are
 not searched. Before anything is shuffled every video is checked: if some cannot
 be read, nothing is shuffled and a text file listing all of them
-(<folder name>_files_to_fix.txt) is written to the output folder.
+(<folder name>_files_to_fix.txt) is written to the output folder. The same list is
+written if a later step fails because of particular videos (FFmpeg cannot convert
+them, some have sound and some do not, a file is damaged while joining).
 
 USAGE:
     pureshuffler [OPTIONS] [INPUT]
@@ -695,68 +777,75 @@ fn cut_index(track: &Track, video_timescale: u32, video_dts: u64) -> usize {
 struct Plan {
     /// `ranges[track][segment]` = half-open range of sample indices.
     ranges: Vec<Vec<(usize, usize)>>,
-    /// Duration correction (track ticks) for the last sample of each segment,
-    /// so audio chunks keep exactly the length of the video chunk they follow.
-    fixes: Vec<Vec<i64>>,
+    /// How many pictures right after the keyframe a segment starts with are
+    /// shown before that keyframe. They need pictures from the segment before,
+    /// so they cannot be decoded after a shuffle and are left out.
+    leading: Vec<usize>,
     segments: usize,
+}
+
+impl Plan {
+    /// The samples of a segment that go into an MP4: all of its range except
+    /// the leading pictures.
+    fn samples(&self, track: usize, segment: usize) -> impl Iterator<Item = usize> {
+        let (s, e) = self.ranges[track][segment];
+        let skip = if track == 0 { self.leading[segment] } else { 0 };
+        (s..e.min(s + 1)).chain((s + 1 + skip).min(e)..e)
+    }
+
+    /// How long the left out leading pictures of a segment are (video ticks).
+    fn leading_ticks(&self, video: &Track, segment: usize) -> u64 {
+        let first = self.ranges[0][segment].0 + 1;
+        video.samples[first..first + self.leading[segment]]
+            .iter()
+            .map(|x| x.dur as u64)
+            .sum()
+    }
+}
+
+/// How many samples directly after the keyframe `start` are shown before it.
+fn leading_pictures(video: &Track, start: usize, end: usize) -> usize {
+    // Files exist that store negative offsets in the unsigned version of the
+    // box, so the values are always read as signed.
+    let shown = |k: usize| video.dts[k] as i64 + video.samples[k].cts as i32 as i64;
+    (start + 1..end)
+        .take_while(|&k| shown(k) < shown(start))
+        .count()
 }
 
 /// `tracks[0]` must be the video track. `allowed` can limit which video samples
 /// may start a chunk (see `video_bounds`).
 fn plan_segments(tracks: &[Track], chunk: f64, allowed: Option<&[bool]>) -> Plan {
     let video = &tracks[0];
-    let bounds = video_bounds(video, chunk, allowed);
-    let segments = bounds.len() + 1;
+    let mut starts = vec![0usize];
+    starts.extend(video_bounds(video, chunk, allowed));
+    let segments = starts.len();
+    let end_of = |seg: usize| starts.get(seg + 1).copied().unwrap_or(video.samples.len());
 
-    let mut ranges: Vec<Vec<(usize, usize)>> = Vec::new();
-    for (ti, track) in tracks.iter().enumerate() {
-        let cuts: Vec<usize> = if ti == 0 {
-            bounds.clone()
-        } else {
-            bounds
-                .iter()
-                .map(|&b| cut_index(track, video.timescale, video.dts[b]))
-                .collect()
-        };
-        let mut track_ranges = Vec::with_capacity(segments);
-        let mut start = 0usize;
-        for seg in 0..segments {
-            let end = if seg < cuts.len() {
-                cuts[seg]
-            } else {
-                track.samples.len()
-            };
-            track_ranges.push((start, end.max(start)));
-            start = end.max(start);
-        }
-        ranges.push(track_ranges);
-    }
-
-    let mut fixes: Vec<Vec<i64>> = Vec::new();
-    for (ti, track) in tracks.iter().enumerate() {
-        let mut fix = vec![0i64; segments];
-        if ti > 0 {
-            for seg in 0..segments - 1 {
-                let (s, e) = ranges[ti][seg];
-                if e <= s {
-                    continue;
-                }
-                let (vs, ve) = ranges[0][seg];
-                let video_ticks: u128 = video.samples[vs..ve].iter().map(|x| x.dur as u128).sum();
-                let wanted = (video_ticks * track.timescale as u128 + video.timescale as u128 / 2)
-                    / video.timescale as u128;
-                let actual: u128 = track.samples[s..e].iter().map(|x| x.dur as u128).sum();
-                fix[seg] = wanted as i64 - actual as i64;
-            }
-        }
-        fixes.push(fix);
-    }
-
-    Plan {
-        ranges,
-        fixes,
+    let mut plan = Plan {
+        ranges: vec![(0..segments).map(|seg| (starts[seg], end_of(seg))).collect()],
+        leading: (0..segments)
+            .map(|seg| leading_pictures(video, starts[seg], end_of(seg)))
+            .collect(),
         segments,
+    };
+    let video_end = video.dts.last().map_or(0, |&t| t)
+        + video.samples.last().map_or(0, |s| s.dur as u64);
+    for track in &tracks[1..] {
+        // The sound that belongs to the pictures that are shown. Sound that
+        // runs on after the last picture is left out: the last chunk ends up
+        // somewhere in the middle, where nothing could be shown with it.
+        let ranges = (0..segments)
+            .map(|seg| {
+                let from = video.dts[starts[seg]] + plan.leading_ticks(video, seg);
+                let to = video.dts.get(end_of(seg)).copied().unwrap_or(video_end);
+                let start = cut_index(track, video.timescale, from);
+                (start, cut_index(track, video.timescale, to).max(start))
+            })
+            .collect();
+        plan.ranges.push(ranges);
     }
+    plan
 }
 
 /// Say how long the chunks really are, next to the length that was asked for.
@@ -823,9 +912,294 @@ struct CutPoints {
     /// it. A BLA picture is meant for splicing: the decoder starts a fresh
     /// picture numbering there, so shuffled chunks do not collide.
     to_bla: Vec<bool>,
+    /// For each sample description how its NAL units are stored.
+    layouts: Vec<Option<NalLayout>>,
+}
+
+/// How the NAL units of an H.264 / H.265 track are stored.
+struct NalLayout {
     /// Bytes of the length in front of every NAL unit.
     length_size: usize,
     hevc: bool,
+    /// How to read picture numbers (H.265 only).
+    numbers: Option<PictureNumbers>,
+}
+
+impl NalLayout {
+    /// From the codec setup: the payload of an `avcC` / `hvcC` box, which is
+    /// also what an MKV keeps.
+    fn new(config: &[u8], hevc: bool) -> Option<Self> {
+        let byte = *config.get(if hevc { 21 } else { 4 })?;
+        Some(NalLayout {
+            length_size: (byte & 3) as usize + 1,
+            hevc,
+            numbers: if hevc { PictureNumbers::new(config) } else { None },
+        })
+    }
+}
+
+fn layout_of<'a>(layouts: &'a [Option<NalLayout>], sample: &Sample) -> Option<&'a NalLayout> {
+    layouts.get((sample.desc as usize).wrapping_sub(1))?.as_ref()
+}
+
+/// Reads the bits of a NAL unit, without the emulation prevention bytes.
+struct NalBits {
+    data: Vec<u8>,
+    bit: usize,
+}
+
+impl NalBits {
+    /// `nal` starts with the two byte H.265 NAL header, which is skipped. The
+    /// interesting fields all sit near the start, so 512 bytes will do.
+    fn new(nal: &[u8]) -> Self {
+        let mut data: Vec<u8> = Vec::new();
+        let mut zeros = 0;
+        for &byte in nal.iter().skip(2).take(512) {
+            if zeros >= 2 && byte == 3 {
+                zeros = 0;
+                continue;
+            }
+            zeros = if byte == 0 { zeros + 1 } else { 0 };
+            data.push(byte);
+        }
+        NalBits { data, bit: 0 }
+    }
+
+    fn take(&mut self, count: u32) -> Option<u32> {
+        let mut value = 0u32;
+        for _ in 0..count {
+            let byte = *self.data.get(self.bit / 8)?;
+            value = (value << 1) | ((byte >> (7 - self.bit % 8)) & 1) as u32;
+            self.bit += 1;
+        }
+        Some(value)
+    }
+
+    /// An Exp-Golomb coded number, `ue(v)`.
+    fn golomb(&mut self) -> Option<u32> {
+        let mut zeros = 0u32;
+        while self.take(1)? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        Some((1u32 << zeros) - 1 + self.take(zeros)?)
+    }
+}
+
+/// What has to be known from the parameter sets of an H.265 video to read the
+/// number of a picture (its "picture order count") from the picture itself.
+struct PictureNumbers {
+    /// How many bits of the number are stored.
+    bits: u32,
+    separate_planes: bool,
+    /// For every PPS: its id, whether an output flag is stored, and how many
+    /// extra bits the slice header has.
+    pps: Vec<(u32, bool, u32)>,
+}
+
+impl PictureNumbers {
+    fn new(hvcc: &[u8]) -> Option<Self> {
+        let mut sps: Option<(u32, bool)> = None;
+        let mut pps = Vec::new();
+        let u16_at = |pos: usize| Some((*hvcc.get(pos)? as usize) << 8 | *hvcc.get(pos + 1)? as usize);
+        let mut pos = 23usize;
+        for _ in 0..*hvcc.get(22)? {
+            let kind = hvcc.get(pos)? & 0x3F;
+            let count = u16_at(pos + 1)?;
+            pos += 3;
+            for _ in 0..count {
+                let len = u16_at(pos)?;
+                let mut bits = NalBits::new(hvcc.get(pos + 2..pos + 2 + len)?);
+                match kind {
+                    33 if sps.is_none() => sps = Some(Self::read_sps(&mut bits)?),
+                    34 => {
+                        let id = bits.golomb()?;
+                        bits.golomb()?; // SPS id
+                        bits.take(1)?; // dependent slices
+                        pps.push((id, bits.take(1)? == 1, bits.take(3)?));
+                    }
+                    _ => {}
+                }
+                pos += 2 + len;
+            }
+        }
+        let (bits, separate_planes) = sps?;
+        Some(PictureNumbers {
+            bits,
+            separate_planes,
+            pps,
+        })
+    }
+
+    /// The number of stored bits, and whether colour planes are separate.
+    fn read_sps(bits: &mut NalBits) -> Option<(u32, bool)> {
+        bits.take(4)?; // VPS id
+        let sub_layers = bits.take(3)? as usize;
+        bits.take(1)?;
+        bits.bit += 96; // profile and level
+        if sub_layers > 0 {
+            let mut skip = 0;
+            for _ in 0..sub_layers {
+                skip += if bits.take(1)? == 1 { 88 } else { 0 };
+                skip += if bits.take(1)? == 1 { 8 } else { 0 };
+            }
+            bits.bit += 2 * (8 - sub_layers) + skip;
+        }
+        bits.golomb()?; // SPS id
+        let separate = bits.golomb()? == 3 && bits.take(1)? == 1;
+        bits.golomb()?; // width
+        bits.golomb()?; // height
+        if bits.take(1)? == 1 {
+            for _ in 0..4 {
+                bits.golomb()?; // cropping
+            }
+        }
+        bits.golomb()?; // bit depths
+        bits.golomb()?;
+        let count = bits.golomb()? + 4;
+        (count <= 16).then_some((count, separate))
+    }
+
+    /// The stored number of a picture. `frame` is the start of its data.
+    fn read(&self, frame: &[u8], length_size: usize) -> Option<u32> {
+        let mut pos = 0usize;
+        loop {
+            let prefix = frame.get(pos..pos + length_size)?;
+            let length = prefix.iter().fold(0usize, |v, &b| (v << 8) | b as usize);
+            let start = pos + length_size;
+            let kind = (frame.get(start)? >> 1) & 0x3F;
+            if kind > 31 {
+                pos = start + length;
+                continue;
+            }
+            if kind == 19 || kind == 20 {
+                return Some(0); // IDR pictures always have number 0
+            }
+            let mut bits = NalBits::new(&frame[start..frame.len().min(start + length)]);
+            bits.take(1)?; // first slice of the picture
+            if (16..=23).contains(&kind) {
+                bits.take(1)?;
+            }
+            let id = bits.golomb()?;
+            let &(_, output_flag, extra) = self.pps.iter().find(|pps| pps.0 == id)?;
+            bits.take(extra)?;
+            bits.golomb()?; // slice type
+            bits.take(output_flag as u32)?;
+            bits.take(if self.separate_planes { 2 } else { 0 })?;
+            return bits.take(self.bits);
+        }
+    }
+}
+
+/// How many of the last pictures of a chunk a decoder may still hold on to.
+const DECODER_MEMORY: usize = 16;
+
+/// A chunk that starts with an H.265 CRA picture starts at some picture number,
+/// not at 0. FFmpeg (so VLC and mpv as well) then still remembers the last
+/// pictures of the chunk before, and if one of them has the same number it
+/// throws the new picture away and the whole chunk is broken. Such chunks are
+/// not put next to each other: one of them trades places with another chunk.
+fn separate_clashing_chunks<R: Read + Seek>(
+    source: &mut R,
+    video: &Track,
+    plan: &Plan,
+    cuts: Option<&CutPoints>,
+    order: &mut [usize],
+) -> AppResult<()> {
+    let cuts = match cuts {
+        Some(cuts) if plan.ranges[0].iter().any(|&(s, _)| cuts.to_bla[s]) => cuts,
+        _ => return Ok(()),
+    };
+    let mut buffer = vec![0u8; 4096];
+    let mut number = |k: usize| -> AppResult<Option<u32>> {
+        let sample = &video.samples[k];
+        let layout = layout_of(&cuts.layouts, sample);
+        let numbers = layout.and_then(|l| l.numbers.as_ref().map(|n| (n, l.length_size)));
+        let (numbers, length_size) = match numbers {
+            Some(found) => found,
+            None => return Ok(None),
+        };
+        let want = (sample.size as usize).min(buffer.len());
+        source.seek(SeekFrom::Start(sample.offset))?;
+        source.read_exact(&mut buffer[..want])?;
+        Ok(numbers.read(&buffer[..want], length_size))
+    };
+    let mut first: Vec<Option<u32>> = Vec::with_capacity(plan.segments);
+    let mut last: Vec<Vec<u32>> = Vec::with_capacity(plan.segments);
+    for &(s, e) in &plan.ranges[0] {
+        check_cancelled()?;
+        first.push(if cuts.to_bla[s] { number(s)? } else { None });
+        let mut numbers = Vec::new();
+        for k in e.saturating_sub(DECODER_MEMORY).max(s)..e {
+            numbers.extend(number(k)?);
+        }
+        last.push(numbers);
+    }
+    trade_places(order, |before, after| {
+        first[after].map_or(false, |number| last[before].contains(&number))
+    });
+    Ok(())
+}
+
+/// Swap items of `order` until no two neighbours clash (as far as possible),
+/// still without leaving any item in its original position.
+fn trade_places(order: &mut [usize], clash: impl Fn(usize, usize) -> bool) {
+    let count = order.len();
+    for i in 1..count {
+        if !clash(order[i - 1], order[i]) {
+            continue;
+        }
+        for j in (i + 1..count).chain(0..i) {
+            order.swap(i, j);
+            let fine = order[i] != i
+                && order[j] != j
+                && [i, i + 1, j, j + 1]
+                    .iter()
+                    .all(|&k| k == 0 || k >= count || !clash(order[k - 1], order[k]));
+            if fine {
+                break;
+            }
+            order.swap(i, j);
+        }
+    }
+}
+
+impl CutPoints {
+    /// Relabel the frame of a keyframe a chunk starts with, if it needs it.
+    fn relabel(&self, sample: &Sample, frame: &mut [u8]) {
+        if let Some(layout) = layout_of(&self.layouts, sample) {
+            cra_to_bla(frame, layout.length_size);
+        }
+    }
+}
+
+/// The NAL layout of an MKV track; `None` for other codecs, and for frames that
+/// are compressed inside the MKV (their bytes cannot be looked at).
+fn mkv_nal_layout(m: &MkvTrack) -> Option<NalLayout> {
+    if m.encoding.is_some() {
+        return None;
+    }
+    NalLayout::new(&m.private, in_band_codec(&m.codec)?)
+}
+
+/// The NAL layout of one MP4 video sample entry, from its `avcC` / `hvcC` box.
+fn entry_nal_layout(entry: &[u8]) -> Option<NalLayout> {
+    let mut pos = 86usize;
+    loop {
+        let size = u32_at(entry, pos).ok()? as usize;
+        let body = entry.get(pos.checked_add(8)?..pos.checked_add(size)?)?;
+        let hevc = match &entry[pos + 4..pos + 8] {
+            b"avcC" => false,
+            b"hvcC" => true,
+            _ => {
+                pos += size;
+                continue;
+            }
+        };
+        return NalLayout::new(body, hevc);
+    }
 }
 
 /// How a keyframe begins.
@@ -848,25 +1222,22 @@ enum Start {
 /// an IDR or BLA picture, or a CRA picture, which gets relabelled as BLA.
 fn clean_cut_points<R: Read + Seek>(
     source: &mut R,
-    m: &MkvTrack,
+    layouts: Vec<Option<NalLayout>>,
     track: &Track,
 ) -> AppResult<Option<CutPoints>> {
-    let (length_size, hevc) = match m.codec.as_str() {
-        "V_MPEG4/ISO/AVC" => (m.private.get(4).map(|b| (b & 3) as usize + 1), false),
-        "V_MPEGH/ISO/HEVC" => (m.private.get(21).map(|b| (b & 3) as usize + 1), true),
-        _ => return Ok(None),
-    };
-    let length_size = match length_size {
-        Some(size) => size,
-        None => return Ok(None),
-    };
+    if layouts.iter().all(Option::is_none) {
+        return Ok(None);
+    }
     let mut allowed = vec![true; track.samples.len()];
     let mut to_bla = vec![false; track.samples.len()];
     let mut buffer = vec![0u8; 4096];
-    for (i, sample) in track.samples.iter().enumerate().skip(1) {
-        if !sample.sync {
-            continue;
-        }
+    // The very first keyframe is looked at too: its chunk always moves.
+    for (i, sample) in track.samples.iter().enumerate() {
+        let layout = match layout_of(&layouts, sample) {
+            Some(layout) if sample.sync => layout,
+            _ => continue,
+        };
+        check_cancelled()?;
         let want = (sample.size as usize).min(buffer.len());
         source.seek(SeekFrom::Start(sample.offset))?;
         source.read_exact(&mut buffer[..want]).map_err(|err| {
@@ -874,7 +1245,7 @@ fn clean_cut_points<R: Read + Seek>(
                 "Could not read the video data (is the file damaged?): {err}"
             ))
         })?;
-        match starts_cleanly(&buffer[..want], length_size, hevc) {
+        match starts_cleanly(&buffer[..want], layout.length_size, layout.hevc) {
             Start::Clean => {}
             Start::Cra => to_bla[i] = true,
             Start::Open => allowed[i] = false,
@@ -883,9 +1254,50 @@ fn clean_cut_points<R: Read + Seek>(
     Ok(Some(CutPoints {
         allowed,
         to_bla,
-        length_size,
-        hevc,
+        layouts,
     }))
+}
+
+/// Which keyframes to cut at: only the clean ones, unless there are none. Says
+/// so when that rules out some of the video's keyframes.
+fn usable_keyframes<'a>(cuts: Option<&'a CutPoints>, video: &Track) -> Option<&'a [bool]> {
+    let cuts = cuts?;
+    let keyframes = || (1..video.samples.len()).filter(|&i| video.samples[i].sync);
+    let all = keyframes().count();
+    let clean = keyframes().filter(|&i| cuts.allowed[i]).count();
+    if clean < all {
+        let note = if clean == 0 {
+            format!(
+                "None of this video's {all} keyframes is a clean starting point (it \
+                 is H.264 with open GOPs), so cuts land on them anyway. A few broken pictures \
+                 or short stutters at the joins are possible."
+            )
+        } else {
+            format!(
+                "Only {clean} of this video's {all} keyframes are clean \
+                 starting points (the rest belong to open GOPs), so cuts only land on those."
+            )
+        };
+        println!("Note:     {note}");
+        report(note);
+    }
+    if clean > 0 {
+        Some(&cuts.allowed)
+    } else {
+        None
+    }
+}
+
+/// Mention pictures that had to be left out at the cuts.
+fn report_left_out(pictures: usize) {
+    if pictures > 0 {
+        let note = format!(
+            "{pictures} picture(s) that were shown just before a cut keyframe were left \
+             out, because they cannot be decoded once the chunks are shuffled."
+        );
+        println!("Note:     {note}");
+        report(note);
+    }
 }
 
 /// Looks at the first picture NAL unit of an H.264 / H.265 access unit (units
@@ -956,6 +1368,27 @@ struct Tables {
     chunk_samples: Vec<(u32, u32)>,
     /// Offset of each new chunk relative to the start of the mdat payload.
     chunk_offsets: Vec<u64>,
+    /// How long the track has to wait before its first sample (track ticks):
+    /// not zero if the chunk that now comes first has no sound at its start.
+    delay: u64,
+}
+
+impl Tables {
+    /// Make the next sample of a sound track start at `wanted`, by changing how
+    /// long the previous one lasts. `clock` is where the track has got to.
+    fn align(&mut self, clock: &mut u64, wanted: u64) {
+        match self.durations.last_mut() {
+            Some(last) => {
+                let start = *clock - *last as u64;
+                *last = wanted.saturating_sub(start).clamp(1, u32::MAX as u64) as u32;
+                *clock = start + *last as u64;
+            }
+            None => {
+                self.delay = wanted;
+                *clock = wanted;
+            }
+        }
+    }
 }
 
 /// Lay out the new file: for every segment in the new order, one chunk per
@@ -963,42 +1396,73 @@ struct Tables {
 fn build_tables(tracks: &[Track], plan: &Plan, order: &[usize]) -> (Vec<Tables>, u64) {
     let mut tables: Vec<Tables> = tracks.iter().map(|_| Tables::default()).collect();
     let mut cursor: u64 = 0;
+    let video = &tracks[0];
+    // Where every track has got to in the new file, in its own ticks. The sound
+    // is lined up with the picture again at the start of every chunk, so a chunk
+    // with too little, too much or no sound does not shift the ones after it.
+    let mut clocks = vec![0u64; tracks.len()];
 
     for &seg in order {
+        let chunk_start = clocks[0];
+        let leading = plan.leading_ticks(video, seg);
         for (ti, track) in tracks.iter().enumerate() {
-            let (s, e) = plan.ranges[ti][seg];
             let table = &mut tables[ti];
-
-            let mut i = s;
-            while i < e {
-                let desc = track.samples[i].desc;
-                let start = cursor;
-                let mut j = i;
-                while j < e && track.samples[j].desc == desc {
-                    cursor += track.samples[j].size as u64;
-                    j += 1;
+            let (s, e) = plan.ranges[ti][seg];
+            if ti > 0 && s < e {
+                // Sound that only starts later in the chunk still does so;
+                // less than a frame is just where the cut happened to land.
+                let from = rescale_u64(
+                    video.dts[plan.ranges[0][seg].0] + leading,
+                    video.timescale,
+                    track.timescale,
+                );
+                let mut late = track.dts[s].saturating_sub(from);
+                if late <= track.samples[s].dur as u64 {
+                    late = 0;
                 }
-                table.chunk_samples.push(((j - i) as u32, desc));
-                table.chunk_offsets.push(start);
-                i = j;
+                let start = rescale_u64(chunk_start, video.timescale, track.timescale);
+                table.align(&mut clocks[ti], start + late);
             }
 
-            let fix = plan.fixes[ti][seg];
-            for k in s..e {
+            let mut run: Option<(u32, u32)> = None; // (samples, description)
+            for k in plan.samples(ti, seg) {
                 let sample = &track.samples[k];
-                let mut duration = sample.dur;
-                if k + 1 == e && fix != 0 {
-                    duration = (sample.dur as i64 + fix).clamp(1, u32::MAX as i64) as u32;
-                }
-                table.durations.push(duration);
+                run = match run {
+                    Some((count, desc)) if desc == sample.desc => Some((count + 1, desc)),
+                    finished => {
+                        table.chunk_samples.extend(finished);
+                        table.chunk_offsets.push(cursor);
+                        Some((1, sample.desc))
+                    }
+                };
+                cursor += sample.size as u64;
+                clocks[ti] += sample.dur as u64;
+                table.durations.push(sample.dur);
                 if track.has_ctts {
-                    table.ctts.push(sample.cts);
+                    // Without the leading pictures the keyframe is shown that
+                    // much sooner after it is decoded.
+                    let cts = if ti == 0 && k == s && leading > 0 {
+                        let sooner = sample.cts as i32 as i64 - leading as i64;
+                        let lowest = if track.ctts_header[0] == 1 { i32::MIN as i64 } else { 0 };
+                        sooner.max(lowest) as i32 as u32
+                    } else {
+                        sample.cts
+                    };
+                    table.ctts.push(cts);
                 }
                 table.sizes.push(sample.size);
                 if sample.sync {
                     table.sync.push(table.sizes.len() as u32);
                 }
             }
+            table.chunk_samples.extend(run);
+        }
+    }
+    let end = clocks[0];
+    for ti in 1..tracks.len() {
+        if !tables[ti].durations.is_empty() {
+            let wanted = rescale_u64(end, video.timescale, tracks[ti].timescale);
+            tables[ti].align(&mut clocks[ti], wanted);
         }
     }
     (tables, cursor)
@@ -1102,6 +1566,35 @@ fn stbl_children(
     Ok(kids)
 }
 
+/// Ticks per second of the movie header, which edit lists are measured in.
+fn movie_timescale(moov: &[Mp4Box]) -> u32 {
+    find_leaf(moov, b"mvhd")
+        .and_then(|mvhd| u32_at(mvhd, if mvhd.first() == Some(&1) { 20 } else { 12 }).ok())
+        .filter(|&scale| scale > 0)
+        .unwrap_or(1000)
+}
+
+/// Make a track start later, with an empty entry in its edit list.
+fn delay_track(trak: &mut Mp4Box, track: &Track, tables: &Tables, movie_scale: u32) {
+    let kids = match &mut trak.body {
+        Body::Container(kids) => kids,
+        Body::Leaf(_) => return,
+    };
+    let (empty, media_time) = find_leaf(kids, b"edts").and_then(read_edts).unwrap_or((0, 0));
+    let total: u64 = tables.durations.iter().map(|&d| d as u64).sum();
+    let delay = rescale_u64(tables.delay, track.timescale, movie_scale);
+    let duration = rescale_u64(total, track.timescale, movie_scale);
+    let edts = Mp4Box::leaf(b"edts", elst_box(empty + delay, duration, media_time));
+    match kids.iter_mut().find(|kid| &kid.typ == b"edts") {
+        Some(old) => *old = edts,
+        None => {
+            // Right after the track header, before the media.
+            let at = kids.iter().position(|kid| &kid.typ == b"mdia").unwrap_or(0);
+            kids.insert(at, edts);
+        }
+    }
+}
+
 /// Serialise a new `moov`: everything from the original is kept (movie header,
 /// edit lists, codec setup, user data ...) except the per-sample tables of the
 /// kept tracks, which are replaced, and tracks that were left out.
@@ -1112,6 +1605,7 @@ fn build_moov(
     base: u64,
     use_co64: bool,
 ) -> AppResult<Vec<u8>> {
+    let movie_scale = movie_timescale(template);
     let mut children: Vec<Mp4Box> = Vec::new();
     for (index, original) in template.iter().enumerate() {
         match &original.typ {
@@ -1126,6 +1620,9 @@ fn build_moov(
                     };
                     if !replaced {
                         return Err(CORRUPT.into());
+                    }
+                    if tables[ti].delay > 0 {
+                        delay_track(&mut trak, &tracks[ti], &tables[ti], movie_scale);
                     }
                     children.push(trak);
                 }
@@ -1255,6 +1752,11 @@ fn copy_samples<R: Read + Seek, W: Write>(
     Ok(())
 }
 
+fn show_written(written: u64, total: u64) {
+    let percent = (written * 100).checked_div(total).unwrap_or(100);
+    set_progress(format!("Writing the shuffled video: {percent}%"));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_output<R: Read + Seek>(
     part: &Path,
@@ -1266,6 +1768,7 @@ fn write_output<R: Read + Seek>(
     tracks: &[Track],
     plan: &Plan,
     order: &[usize],
+    cuts: Option<&CutPoints>,
 ) -> AppResult<()> {
     let file = File::create(part)
         .map_err(|e| BoxError::from(format!("Could not create {}: {e}", part.display())))?;
@@ -1285,15 +1788,32 @@ fn write_output<R: Read + Seek>(
     let mut buffer = vec![0u8; 1 << 20];
     let mut written = 0u64;
     let mut last_decile = 0u64;
+    let copy_failed = |err: io::Error| {
+        BoxError::from(format!(
+            "Could not copy the video data (is the file damaged?): {err}"
+        ))
+    };
     for &seg in order {
+        check_cancelled()?;
         for (ti, track) in tracks.iter().enumerate() {
-            let (s, e) = plan.ranges[ti][seg];
+            let (mut s, e) = plan.ranges[ti][seg];
+            if ti == 0 {
+                // The keyframe, then whatever follows the leading pictures.
+                let first = &track.samples[s];
+                let mut frame = vec![0u8; first.size as usize];
+                input
+                    .seek(SeekFrom::Start(first.offset))
+                    .and_then(|_| input.read_exact(&mut frame))
+                    .map_err(copy_failed)?;
+                if let Some(cuts) = cuts.filter(|cuts| cuts.to_bla[s]) {
+                    cuts.relabel(first, &mut frame);
+                }
+                out.write_all(&frame)?;
+                written += first.size as u64;
+                s += 1 + plan.leading[seg];
+            }
             let samples = &track.samples[s..e];
-            copy_samples(input, samples, &mut out, &mut buffer).map_err(|err| {
-                BoxError::from(format!(
-                    "Could not copy the video data (is the file damaged?): {err}"
-                ))
-            })?;
+            copy_samples(input, samples, &mut out, &mut buffer).map_err(copy_failed)?;
             written += samples.iter().map(|x| x.size as u64).sum::<u64>();
         }
         let decile = if payload == 0 { 10 } else { written * 10 / payload };
@@ -1301,6 +1821,7 @@ fn write_output<R: Read + Seek>(
             last_decile = decile;
             println!("Writing: {}%", decile * 10);
         }
+        show_written(written, payload);
     }
     out.flush()?;
     Ok(())
@@ -1504,7 +2025,7 @@ struct MkvTrack {
     bit_depth: u32,
     language: String,
     /// Compression or encryption of the frame data (not supported).
-    encoded: bool,
+    encoding: Option<Vec<u8>>,
     /// The whole `TrackEntry` payload, copied as it is when writing Matroska.
     raw: Vec<u8>,
     frames: Vec<Frame>,
@@ -1525,7 +2046,7 @@ fn parse_track_entry(data: &[u8]) -> AppResult<MkvTrack> {
         channels: 1,
         bit_depth: 0,
         language: String::from("eng"),
-        encoded: false,
+        encoding: None,
         raw: data.to_vec(),
         frames: Vec::new(),
     };
@@ -1537,7 +2058,7 @@ fn parse_track_entry(data: &[u8]) -> AppResult<MkvTrack> {
             0x63A2 => t.private = body.to_vec(),
             0x23E383 => t.default_duration = ebml_uint(body),
             0x22B59C => t.language = ebml_text(body),
-            0x6D80 => t.encoded = true,
+            0x6D80 => t.encoding = Some(body.to_vec()),
             0xE0 => {
                 for (vid, v) in ebml_children(body)? {
                     match vid {
@@ -1770,21 +2291,36 @@ fn scan_cluster(
     Ok(end)
 }
 
-/// Walk the whole file: returns the timecode scale (nanoseconds per timecode
-/// unit) and every track with the location of all its frames.
-fn scan_matroska(file: &mut File, file_len: u64) -> AppResult<(u64, Vec<MkvTrack>)> {
+/// The segment: the element that holds everything but the file header.
+fn find_segment(file: &mut File, file_len: u64) -> AppResult<Element> {
     let mut pos = 0u64;
-    let (segment_start, segment_end) = loop {
+    loop {
         let el = read_element(file, pos, file_len)?.ok_or(MKV_CORRUPT)?;
         if el.id == ID_SEGMENT {
-            let end = match el.size {
-                Some(size) => el.data_pos.saturating_add(size).min(file_len),
-                None => file_len,
-            };
-            break (el.data_pos, end);
+            return Ok(el);
         }
         let size = el.size.ok_or(MKV_CORRUPT)?;
         pos = el.data_pos.checked_add(size).ok_or(MKV_CORRUPT)?;
+    }
+}
+
+/// True if the file ends before the segment does: it was probably not copied or
+/// downloaded completely. What is there can still be used.
+fn matroska_cut_short(file: &mut File, file_len: u64) -> AppResult<bool> {
+    let segment = find_segment(file, file_len)?;
+    Ok(segment
+        .size
+        .map_or(false, |size| segment.data_pos.saturating_add(size) > file_len))
+}
+
+/// Walk the whole file: returns the timecode scale (nanoseconds per timecode
+/// unit) and every track with the location of all its frames.
+fn scan_matroska(file: &mut File, file_len: u64) -> AppResult<(u64, Vec<MkvTrack>)> {
+    let segment = find_segment(file, file_len)?;
+    let segment_start = segment.data_pos;
+    let segment_end = match segment.size {
+        Some(size) => segment_start.saturating_add(size).min(file_len),
+        None => file_len,
     };
 
     let mut scale = 1_000_000u64;
@@ -1792,6 +2328,7 @@ fn scan_matroska(file: &mut File, file_len: u64) -> AppResult<(u64, Vec<MkvTrack
     let mut pos = segment_start;
     while let Some(el) = read_element(file, pos, segment_end)? {
         if el.id == ID_CLUSTER {
+            check_cancelled()?;
             pos = scan_cluster(file, &el, segment_end, scale, &mut tracks)?;
             continue;
         }
@@ -1802,6 +2339,9 @@ fn scan_matroska(file: &mut File, file_len: u64) -> AppResult<(u64, Vec<MkvTrack
                 for (id, body) in ebml_children(&payload)? {
                     if id == ID_TIMECODE_SCALE {
                         scale = ebml_uint(body);
+                        if scale == 0 || scale > 1_000_000_000 {
+                            return Err(MKV_CORRUPT.into());
+                        }
                     }
                 }
             }
@@ -1816,9 +2356,6 @@ fn scan_matroska(file: &mut File, file_len: u64) -> AppResult<(u64, Vec<MkvTrack
             _ => {}
         }
         pos = el.data_pos.saturating_add(size);
-    }
-    if scale == 0 || scale > 1_000_000_000 {
-        return Err(MKV_CORRUPT.into());
     }
     Ok((scale, tracks))
 }
@@ -2179,14 +2716,6 @@ fn mkv_track(
     let to_u32 = |value: u64| value.min(u32::MAX as u64) as u32;
     let end_ms = to_ms(total);
 
-    // Edit list that hides `delay`. (A track that starts late gets no empty
-    // edit: the shuffled chunks of every track are laid out back to back, so a
-    // start offset would only push the audio out of step with the video.)
-    let mut edits: Vec<(u32, i32)> = Vec::new();
-    if delay > 0 {
-        edits.push((to_u32(end_ms), delay.min(i32::MAX as i64) as i32));
-    }
-
     let mut tkhd = vec![0, 0, 0, 3]; // version 0, enabled and in the movie
     push_u32(&mut tkhd, 0);
     push_u32(&mut tkhd, 0);
@@ -2248,16 +2777,11 @@ fn mkv_track(
     );
 
     let mut trak_kids = vec![Mp4Box::leaf(b"tkhd", tkhd)];
-    if !edits.is_empty() {
-        let mut elst = vec![0u8; 4];
-        push_u32(&mut elst, edits.len() as u32);
-        for &(duration, media_time) in &edits {
-            push_u32(&mut elst, duration);
-            elst.extend_from_slice(&media_time.to_be_bytes());
-            elst.extend_from_slice(&1u16.to_be_bytes()); // normal speed
-            elst.extend_from_slice(&0u16.to_be_bytes());
-        }
-        trak_kids.push(container(b"edts", vec![Mp4Box::leaf(b"elst", elst)]));
+    if delay > 0 {
+        // Edit list that hides `delay`. (A leaf, as when an MP4 is read: that is
+        // what `patch_movie_durations` looks for.)
+        let elst = elst_box(0, end_ms, delay);
+        trak_kids.push(Mp4Box::leaf(b"edts", elst));
     }
     trak_kids.push(mdia);
 
@@ -2298,24 +2822,28 @@ fn read_matroska(
         // Only the first audio track is kept (the one listed as track 1), so a
         // player cannot pick another language by itself.
         if m.kind == 2 && !audio.is_empty() {
-            println!(
-                "Note:     audio track {} ({}, language {}) left out: only the first audio track is kept",
+            let note = format!(
+                "Audio track {} ({}, language {}) left out: only the first audio track is kept.",
                 m.number, m.codec, m.language
             );
+            println!("Note:     {note}");
+            report(note);
             extra_audio += 1;
             continue;
         }
         let stsd = match mkv_stsd(file, m)? {
             Some(stsd) => stsd,
             None => {
-                println!(
-                    "Note:     track {} ({}) uses a codec that cannot be stored in an MP4 and was left out",
+                let note = format!(
+                    "Track {} ({}) uses a codec that cannot be stored in an MP4 and was left out.",
                     m.number, m.codec
                 );
+                println!("Note:     {note}");
+                report(note);
                 continue;
             }
         };
-        if m.encoded {
+        if m.encoding.is_some() {
             return Err(format!(
                 "Track {} ({}) is compressed or encrypted inside the MKV, which this tool cannot copy unchanged.",
                 m.number, m.codec
@@ -2468,9 +2996,8 @@ fn mkv_seek_head(info: u64, tracks: u64, cues: u64) -> Vec<u8> {
 
 /// H.264 / H.265 videos whose codec setup differs from clip to clip (different
 /// encoder settings, even at the same picture size), joined into one video
-/// track. The track keeps the first clip's setup; at every point where the
-/// picture continues with a clip whose setup differs from the one the decoder
-/// has, that clip's parameter sets (SPS, PPS, VPS) are written in front of the
+/// track. The track keeps the first clip's setup, and the parameter sets (SPS,
+/// PPS, VPS) of the clip a keyframe comes from are written in front of every
 /// keyframe, inside the stream. A decoder switches to them by itself. Without
 /// this the clips would need separate sample descriptions in an MP4, and VLC
 /// rebuilds its video window and starts the clip like a new file every time
@@ -2650,7 +3177,7 @@ fn write_matroska<R: Read + Seek>(
     tracks: &[Track],
     clusters: &[Vec<MkvPlaced>],
     total_bytes: u64,
-    bla_length_size: usize,
+    cuts: Option<&CutPoints>,
     inject: Option<&ParamSwitch>,
 ) -> AppResult<()> {
     let file = File::create(part)
@@ -2680,6 +3207,7 @@ fn write_matroska<R: Read + Seek>(
     let mut last_decile = 0u64;
 
     for cluster in clusters {
+        check_cancelled()?;
         let cluster_pos = out.written - data_start;
         let cluster_time = cluster[0].pts;
         let time_element = ebml_uint_element(ID_CLUSTER_TIME, cluster_time.max(0) as u64);
@@ -2713,8 +3241,8 @@ fn write_matroska<R: Read + Seek>(
                     "Could not copy the video data (is the file damaged?): {err}"
                 ))
             })?;
-            if f.to_bla && bla_length_size > 0 {
-                cra_to_bla(&mut buffer, bla_length_size);
+            if let Some(cuts) = cuts.filter(|_| f.to_bla) {
+                cuts.relabel(sample, &mut buffer);
             }
             match (f.sets, inject) {
                 (Some(clip), Some(switch)) => {
@@ -2741,6 +3269,7 @@ fn write_matroska<R: Read + Seek>(
             last_decile = decile;
             println!("Writing: {}%", decile * 10);
         }
+        show_written(written_bytes, total_bytes);
     }
 
     // Cues (the seek index), so players can jump around in the shuffled file.
@@ -2847,7 +3376,9 @@ fn shuffle_matroska_tracks<R: Read + Seek>(
         );
     }
     if skipped > 0 {
-        println!("Note:     {skipped} other track(s) (subtitles or extra video) left out");
+        let note = format!("{skipped} other track(s) (subtitles or extra video) left out.");
+        println!("Note:     {note}");
+        report(note);
     }
 
     // Cut points. For H.264 and H.265 only keyframes that a decoder can start
@@ -2855,42 +3386,8 @@ fn shuffle_matroska_tracks<R: Read + Seek>(
     // followed by pictures that need the frames before it, and once the chunks
     // are shuffled those frames are the wrong ones, which shows up as broken
     // pictures and decoder stalls at every join.
-    let cuts = clean_cut_points(source, kept[0], &tracks[0])?;
-    let other_keyframes = tracks[0]
-        .samples
-        .iter()
-        .skip(1)
-        .filter(|s| s.sync)
-        .count();
-    let clean_keyframes = cuts.as_ref().map_or(other_keyframes, |cuts| {
-        tracks[0]
-            .samples
-            .iter()
-            .enumerate()
-            .skip(1)
-            .filter(|(i, s)| s.sync && cuts.allowed[*i])
-            .count()
-    });
-    let allowed: Option<&[bool]> = match &cuts {
-        Some(cuts) if clean_keyframes > 0 => Some(cuts.allowed.as_slice()),
-        _ => None,
-    };
-    if cuts.is_some() && clean_keyframes < other_keyframes {
-        let note = if clean_keyframes == 0 {
-            format!(
-                "None of this video's {other_keyframes} keyframes is a clean starting point (it \
-                 is H.264 with open GOPs), so cuts land on them anyway. A few broken pictures \
-                 or short stutters at the joins are possible."
-            )
-        } else {
-            format!(
-                "Only {clean_keyframes} of this video's {other_keyframes} keyframes are clean \
-                 starting points (the rest belong to open GOPs), so cuts only land on those."
-            )
-        };
-        println!("Note:     {note}");
-        report(note);
-    }
+    let cuts = clean_cut_points(source, vec![mkv_nal_layout(kept[0])], &tracks[0])?;
+    let allowed = usable_keyframes(cuts.as_ref(), &tracks[0]);
 
     let plan = plan_segments(&tracks, chunk, allowed);
     if plan.segments < 2 {
@@ -2903,7 +3400,8 @@ fn shuffle_matroska_tracks<R: Read + Seek>(
         .into());
     }
 
-    let order = shuffle_segments((0..plan.segments).collect::<Vec<usize>>(), seed)?;
+    let mut order = shuffle_segments((0..plan.segments).collect::<Vec<usize>>(), seed)?;
+    separate_clashing_chunks(source, &tracks[0], &plan, cuts.as_ref(), &mut order)?;
     let order_text = order
         .iter()
         .map(|seg| format!("{seg:06}"))
@@ -2932,9 +3430,6 @@ fn shuffle_matroska_tracks<R: Read + Seek>(
     let mut last_time: Vec<Option<i64>> = vec![None; tracks.len()];
     let mut audio_cursor: Vec<Option<i64>> = vec![None; tracks.len()];
     let mut left_out_leading = 0usize;
-    // Which clip's codec setup the decoder has right now (the track header
-    // carries the first clip's).
-    let mut active_clip = 0usize;
     let mut base = 0i64;
     for &seg in &order {
         let mut items: Vec<MkvPlaced> = Vec::new();
@@ -2966,16 +3461,11 @@ fn shuffle_matroska_tracks<R: Read + Seek>(
             .unwrap_or(first_shown);
         for &k in &frames {
             let shown = kept[0].frames[k].pts - zero;
-            let mut sets = None;
-            if let Some(switch) = switch {
-                let clip = switch.clip_of(kept[0].frames[k].offset);
-                if clip != active_clip {
-                    if switch.sets[clip] != switch.sets[active_clip] {
-                        sets = Some(clip);
-                    }
-                    active_clip = clip;
-                }
-            }
+            // In front of every keyframe, not only where the clip changes: a
+            // player that jumps into the middle of a clip has to get its setup.
+            let sets = switch
+                .filter(|_| tracks[0].samples[k].sync)
+                .map(|switch| switch.clip_of(kept[0].frames[k].offset));
             items.push(MkvPlaced {
                 track: 0,
                 sample: k,
@@ -3042,7 +3532,12 @@ fn shuffle_matroska_tracks<R: Read + Seek>(
                 if f.time <= previous {
                     let push = previous + 1 - f.time;
                     f.time += push;
-                    f.pts += push;
+                    // For the picture this time only sets the order of the
+                    // frames; when it is shown must not change, or it would
+                    // collide with the next picture.
+                    if f.track > 0 {
+                        f.pts += push;
+                    }
                 }
             }
             last_time[f.track] = Some(f.time);
@@ -3051,14 +3546,7 @@ fn shuffle_matroska_tracks<R: Read + Seek>(
         placed.push(items);
     }
     let total_duration = base;
-    if left_out_leading > 0 {
-        let note = format!(
-            "{left_out_leading} picture(s) that were shown just before a cut keyframe were left \
-             out, because they cannot be decoded once the chunks are shuffled."
-        );
-        println!("Note:     {note}");
-        report(note);
-    }
+    report_left_out(left_out_leading);
 
     // No negative times in the new file.
     let min_pts = placed
@@ -3144,7 +3632,7 @@ fn shuffle_matroska_tracks<R: Read + Seek>(
         &tracks,
         &clusters,
         total_bytes,
-        cuts.as_ref().map_or(0, |c| if c.hevc { c.length_size } else { 0 }),
+        cuts.as_ref(),
         switch,
     ) {
         let _ = fs::remove_file(&part);
@@ -3273,6 +3761,9 @@ fn shuffle_video(
     println!("Output:   {}", output.display());
     println!("Wanted:   chunks of about {chunk} seconds (cuts land on keyframes)\n");
 
+    if input_is_matroska && matroska_cut_short(&mut file, file_len)? {
+        report(String::from(CUT_SHORT));
+    }
     if output_is_matroska {
         println!("Format:   Matroska/WebM (the output stays Matroska, all audio tracks are kept)");
         let doctype = if output_extension.as_deref() == Some("webm") {
@@ -3319,10 +3810,21 @@ fn finish_mp4<R: Read + Seek>(
     );
     println!("Audio:    {} track(s)", tracks.len() - 1);
     if skipped > 0 {
-        println!("Note:     {skipped} other track(s) (subtitles, timecode, extra video or audio) left out");
+        let note = format!(
+            "{skipped} other track(s) (subtitles, timecode, extra video or audio) left out."
+        );
+        println!("Note:     {note}");
+        report(note);
     }
 
-    let plan = plan_segments(&tracks, chunk, None);
+    // Only cut where a decoder can start cleanly (see `clean_cut_points`).
+    let layouts = split_stsd(&tracks[0].stsd)?
+        .iter()
+        .map(|entry| entry_nal_layout(entry))
+        .collect();
+    let cuts = clean_cut_points(&mut source, layouts, &tracks[0])?;
+    let allowed = usable_keyframes(cuts.as_ref(), &tracks[0]);
+    let plan = plan_segments(&tracks, chunk, allowed);
     if plan.segments < 2 {
         return Err(format!(
             "Could not split this video into at least two chunks. Cuts can only land on \
@@ -3333,7 +3835,8 @@ fn finish_mp4<R: Read + Seek>(
         .into());
     }
 
-    let order = shuffle_segments((0..plan.segments).collect::<Vec<usize>>(), seed)?;
+    let mut order = shuffle_segments((0..plan.segments).collect::<Vec<usize>>(), seed)?;
+    separate_clashing_chunks(&mut source, &tracks[0], &plan, cuts.as_ref(), &mut order)?;
     let order_text = order
         .iter()
         .map(|seg| format!("{seg:06}"))
@@ -3342,6 +3845,7 @@ fn finish_mp4<R: Read + Seek>(
     println!("\nShuffling and joining {} chunks...", plan.segments);
     println!("Chunk order: {order_text}\n");
     report_chunk_lengths(&tracks[0], &plan, chunk);
+    report_left_out(plan.leading.iter().sum());
 
     let (tables, payload) = build_tables(&tracks, &plan, &order);
 
@@ -3388,6 +3892,7 @@ fn finish_mp4<R: Read + Seek>(
         &tracks,
         &plan,
         &order,
+        cuts.as_ref(),
     ) {
         let _ = fs::remove_file(&part);
         return Err(error);
@@ -3419,6 +3924,9 @@ fn finish_mp4<R: Read + Seek>(
 /// Extensions of the files that are picked up from a folder.
 const VIDEO_EXTENSIONS: [&str; 5] = ["mp4", "m4v", "mov", "mkv", "webm"];
 
+const CUT_SHORT: &str = "The file is cut short (it was probably not copied or downloaded \
+     completely). Only the part that is there was used.";
+
 /// What a finished run reports back.
 #[allow(dead_code)] // `videos` is only shown by the Windows window
 struct ShuffleOutcome {
@@ -3436,6 +3944,7 @@ struct ShuffleOutcome {
 
 /// Where the combined and shuffled video of a folder is written.
 #[allow(dead_code)] // `File` is only used by the command-line version
+#[derive(Clone, Copy)]
 enum FolderOutput<'a> {
     /// This exact file; its extension (`.mp4`, `.mkv`, `.webm`) picks the format.
     File(&'a Path),
@@ -3739,120 +4248,378 @@ struct BrokenVideo {
     reason: String,
 }
 
+/// How a video's picture is stored and how it is meant to be shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Picture {
+    /// The size of the stored picture.
+    coded: (u32, u32),
+    /// The size it is shown at: upright, and with square pixels.
+    shown: (u32, u32),
+    /// The part of the MP4 track matrix that turns or mirrors the picture.
+    /// Phones film sideways and have the player turn the video with this.
+    turn: [i32; 4],
+}
+
+const UPRIGHT: [i32; 4] = [0x0001_0000, 0, 0, 0x0001_0000];
+
+impl Picture {
+    /// `display` is only used for its shape: some files give an aspect ratio
+    /// there and not a size.
+    fn new(coded: (u32, u32), display: (u32, u32), turn: [i32; 4]) -> Self {
+        let mut shown = coded;
+        let (across, down) = (
+            display.0 as u64 * coded.1 as u64,
+            display.1 as u64 * coded.0 as u64,
+        );
+        // Up to 1% off is rounding.
+        if across > 0 && down > 0 && across.abs_diff(down) * 100 > down {
+            let height = display.1 as u64;
+            shown.0 = ((across + height / 2) / height).min(u32::MAX as u64) as u32;
+        }
+        if turn[0] == 0 && turn[3] == 0 {
+            shown = (shown.1, shown.0);
+        }
+        Picture { coded, shown, turn }
+    }
+
+    fn is_upright(&self) -> bool {
+        self.turn[1] == 0 && self.turn[2] == 0 && self.turn[0] >= 0 && self.turn[3] >= 0
+    }
+}
+
+/// Display size and turn from a track header (`tkhd`).
+fn track_header_picture(tkhd: &[u8]) -> Option<((u32, u32), [i32; 4])> {
+    let matrix = if *tkhd.first()? == 1 { 52 } else { 40 };
+    let value = |at: usize| u32_at(tkhd, matrix + at).ok();
+    let turn = [
+        value(0)? as i32,
+        value(4)? as i32,
+        value(12)? as i32,
+        value(16)? as i32,
+    ];
+    Some(((value(36)? >> 16, value(40)? >> 16), turn))
+}
+
+/// What the check of one video found out about it.
+struct Checked {
+    /// `None` if the file does not say how big the picture is.
+    picture: Option<Picture>,
+    /// An MKV that ends too early.
+    cut_short: bool,
+}
+
 /// Reads one video far enough to know that the shuffler can use it: the same
 /// first steps the shuffler itself takes (read the file's layout and find the
 /// video track).
-fn check_video(path: &Path) -> AppResult<()> {
+fn check_video(path: &Path) -> AppResult<Checked> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     if is_matroska(&mut file)? {
         let (_, tracks) = scan_matroska(&mut file, len)?;
-        if !tracks.iter().any(|m| m.kind == 1 && !m.frames.is_empty()) {
-            return Err("No video track was found in this file.".into());
-        }
+        let video = tracks
+            .iter()
+            .find(|m| m.kind == 1 && !m.frames.is_empty())
+            .ok_or("No video track was found in this file.")?;
+        Ok(Checked {
+            picture: (video.width > 0 && video.height > 0).then(|| {
+                Picture::new(
+                    (video.width, video.height),
+                    (video.display_width, video.display_height),
+                    UPRIGHT,
+                )
+            }),
+            cut_short: matroska_cut_short(&mut file, len)?,
+        })
     } else {
-        load_mp4(&mut file, len)?;
+        let (_, moov, tracks, _) = load_mp4(&mut file, len)?;
+        for track in &tracks {
+            let ends = track.samples.iter().map(|s| s.offset.saturating_add(s.size as u64));
+            check_data_fits(ends, track.samples.len(), len)?;
+        }
+        let coded = split_stsd(&tracks[0].stsd)?
+            .first()
+            .and_then(|entry| entry_dimensions(entry))
+            .filter(|&(w, h)| w > 0 && h > 0);
+        let (display, turn) = moov
+            .get(tracks[0].index)
+            .and_then(|trak| match &trak.body {
+                Body::Container(kids) => find_leaf(kids, b"tkhd"),
+                Body::Leaf(_) => None,
+            })
+            .and_then(track_header_picture)
+            .unwrap_or(((0, 0), UPRIGHT));
+        Ok(Checked {
+            picture: coded.map(|coded| Picture::new(coded, display, turn)),
+            cut_short: false,
+        })
+    }
+}
+
+/// A file that was copied or downloaded only in part still has its index at the
+/// start, so it looks fine until the pictures and sound it points to turn out to
+/// lie past the end of the file. `ends` are the end positions of all the
+/// samples (or frames) of one track; `count` is how many there are.
+fn check_data_fits(ends: impl Iterator<Item = u64>, count: usize, len: u64) -> AppResult<()> {
+    let missing = ends.filter(|&end| end > len).count();
+    if missing > 0 {
+        return Err(format!(
+            "The file is cut short: {missing} of {count} pieces of picture or sound lie past the \
+             end of the file (it was probably not copied or downloaded completely)."
+        )
+        .into());
     }
     Ok(())
 }
 
-/// Checks every video and returns *all* the ones that cannot be used, instead
-/// of stopping at the first. A file that makes the reader panic counts as
-/// broken too.
-fn find_broken_videos(videos: &[(String, PathBuf)]) -> Vec<BrokenVideo> {
-    let mut broken = Vec::new();
-    for (name, path) in videos {
-        let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check_video(path)));
-        let reason = match checked {
-            Ok(Ok(())) => continue,
-            Ok(Err(error)) => error.to_string(),
-            Err(_) => String::from(
-                "Reading this file caused an internal error, so it is most likely damaged.",
-            ),
-        };
-        broken.push(BrokenVideo {
-            name: name.clone(),
-            path: path.clone(),
-            reason,
-        });
+/// Checks one video, treating a reader that panics as a damaged file instead of
+/// letting it stop the whole program.
+fn check_video_safely(path: &Path) -> std::result::Result<Checked, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check_video(path))) {
+        Ok(Ok(checked)) => Ok(checked),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err(String::from(
+            "Reading this file caused an internal error, so it is most likely damaged.",
+        )),
     }
-    broken
 }
 
-/// Writes the list of files that have to be fixed to a text file in `dir`
-/// (never over an existing file) and returns the error to show the person.
-fn report_broken_videos(
-    dir: &Path,
-    folder: &Path,
-    total: usize,
-    broken: &[BrokenVideo],
-    unreadable_folders: &[String],
-) -> BoxError {
-    let stem = folder
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| String::from("videos"));
-
-    let mut text = String::new();
-    text.push_str("SHUFFLE FAILED: FILES THAT NEED TO BE FIXED\n");
-    text.push_str("===========================================\n\n");
-    text.push_str(&format!("Folder:  {}\n", folder.display()));
-    text.push_str(&format!(
-        "Videos:  {total} found, {} of them cannot be used\n\n",
-        broken.len()
-    ));
-    text.push_str(
-        "Nothing was shuffled. The shuffler needs every video in the folder to be readable,\n\
-         and the files below are not. Repair or replace them (or move them out of the\n\
-         folder), then run the shuffler again.\n\n",
-    );
-    for (number, video) in broken.iter().enumerate() {
-        text.push_str(&format!(
-            "{}. {}\n   Full path: {}\n   Problem:   {}\n\n",
-            number + 1,
-            video.name,
-            video.path.display(),
-            video.reason
-        ));
+/// Checks every video and returns *all* the ones that cannot be used, instead
+/// of stopping at the first, next to what was found out about the others. A
+/// file that makes the reader panic counts as broken too.
+fn check_videos(videos: &[(String, PathBuf)]) -> (Vec<Checked>, Vec<BrokenVideo>) {
+    let mut checked = Vec::new();
+    let mut broken = Vec::new();
+    for (i, (name, path)) in videos.iter().enumerate() {
+        if is_cancelled() {
+            break;
+        }
+        set_progress(format!("Checking video {} of {}", i + 1, videos.len()));
+        match check_video_safely(path) {
+            Ok(found) => checked.push(found),
+            Err(reason) => broken.push(BrokenVideo {
+                name: name.clone(),
+                path: path.clone(),
+                reason,
+            }),
+        }
     }
-    if !unreadable_folders.is_empty() {
-        text.push_str("Folders that could not be searched:\n");
-        for skipped in unreadable_folders {
-            text.push_str(&format!("   {skipped}\n"));
+    (checked, broken)
+}
+
+/// The error that says the list of files to fix has already been written, so
+/// the same failure is not listed a second time further up.
+#[derive(Debug)]
+struct FilesListed(String);
+
+impl std::fmt::Display for FilesListed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for FilesListed {}
+
+/// An error that is about the chosen settings and not about any video, so
+/// there is no point in checking the videos again to look for a culprit.
+#[derive(Debug)]
+struct SettingsProblem(String);
+
+impl std::fmt::Display for SettingsProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for SettingsProblem {}
+
+fn settings_problem(text: impl Into<String>) -> BoxError {
+    BoxError::from(SettingsProblem(text.into()))
+}
+
+/// A reason squeezed onto one line, for the short message in the window (the
+/// text file keeps the full reason).
+fn one_line(text: &str) -> String {
+    let joined = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if joined.chars().count() > 200 {
+        let cut: String = joined.chars().take(200).collect();
+        format!("{cut}...")
+    } else {
+        joined
+    }
+}
+
+/// What is needed to write the list of files to fix.
+struct FailureList<'a> {
+    /// Where the text file goes: the output folder.
+    dir: PathBuf,
+    folder: &'a Path,
+    /// How many videos were found in the folder.
+    total: usize,
+    unreadable_folders: &'a [String],
+}
+
+impl<'a> FailureList<'a> {
+    fn new(
+        output: FolderOutput<'_>,
+        folder: &'a Path,
+        total: usize,
+        unreadable_folders: &'a [String],
+    ) -> AppResult<Self> {
+        let dir = match output {
+            FolderOutput::Folder(dir) => absolutize(dir)?,
+            FolderOutput::File(path) => absolutize(path)?
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| folder.to_path_buf()),
+        };
+        Ok(Self {
+            dir,
+            folder,
+            total,
+            unreadable_folders,
+        })
+    }
+
+    /// Writes the list of files that have to be fixed to a text file in the
+    /// output folder (never over an existing file) and returns the error to
+    /// show the person. `stage` says what the shuffler was doing when it
+    /// failed; `error` is the error that stopped it, when there is one.
+    fn write(&self, stage: &str, broken: &[BrokenVideo], error: Option<&str>) -> BoxError {
+        if is_cancelled() {
+            // Whatever failed did so because the run was being stopped.
+            return BoxError::from(Cancelled);
+        }
+        let total = self.total;
+        let stem = self
+            .folder
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| String::from("videos"));
+
+        let mut text = String::new();
+        text.push_str("SHUFFLE FAILED: FILES THAT NEED TO BE FIXED\n");
+        text.push_str("===========================================\n\n");
+        text.push_str(&format!("Folder:  {}\n", self.folder.display()));
+        text.push_str(&format!(
+            "Videos:  {total} found, {} of them cannot be used\n",
+            broken.len()
+        ));
+        text.push_str(&format!("Stopped: {stage}\n"));
+        if let Some(error) = error {
+            text.push_str(&format!("Error:   {}\n", error.replace('\n', "\n         ")));
         }
         text.push('\n');
-    }
-    if cfg!(windows) {
-        text = text.replace('\n', "\r\n");
-    }
+        text.push_str(
+            "The shuffle did not finish. The shuffler needs every video in the folder to be\n\
+             usable, and the files below are not. Repair or replace them (or move them out of\n\
+             the folder), then run the shuffler again.\n\n",
+        );
+        for (number, video) in broken.iter().enumerate() {
+            text.push_str(&format!(
+                "{}. {}\n   Full path: {}\n   Problem:   {}\n\n",
+                number + 1,
+                video.name,
+                video.path.display(),
+                video.reason.replace('\n', "\n              ")
+            ));
+        }
+        if !self.unreadable_folders.is_empty() {
+            text.push_str("Folders that could not be searched:\n");
+            for skipped in self.unreadable_folders {
+                text.push_str(&format!("   {skipped}\n"));
+            }
+            text.push('\n');
+        }
+        if cfg!(windows) {
+            text = text.replace('\n', "\r\n");
+        }
 
-    let saved = fs::create_dir_all(dir).and_then(|_| {
-        let path = unique_path(dir, &format!("{stem}_files_to_fix"), "txt");
-        fs::write(&path, text.as_bytes()).map(|_| path)
-    });
+        let saved = fs::create_dir_all(&self.dir).and_then(|_| {
+            let path = unique_path(&self.dir, &format!("{stem}_files_to_fix"), "txt");
+            fs::write(&path, text.as_bytes()).map(|_| path)
+        });
 
-    // The window shows only a few of them; the text file has every one.
-    let limit = if saved.is_ok() { 5 } else { broken.len() };
-    let mut shown: Vec<String> = broken
+        // The window shows only a few of them; the text file has every one.
+        let limit = if saved.is_ok() { 5 } else { broken.len() };
+        let mut shown: Vec<String> = broken
+            .iter()
+            .take(limit)
+            .map(|video| format!("  - {}: {}", video.name, one_line(&video.reason)))
+            .collect();
+        if broken.len() > limit {
+            shown.push(format!("  ... and {} more", broken.len() - limit));
+        }
+        let saved_note = match saved {
+            Ok(path) => format!(
+                "The full list of files to fix was saved to:\n{}",
+                path.display()
+            ),
+            Err(error) => format!("The list of files to fix could not be saved ({error})."),
+        };
+        BoxError::from(FilesListed(format!(
+            "{} of {total} video(s) could not be used ({stage}), so the shuffle did not finish:\n{}\n\n{saved_note}",
+            broken.len(),
+            shown.join("\n")
+        )))
+    }
+}
+
+/// Finds the videos that have a different amount of sound than most of the
+/// others (videos with and without sound cannot be joined without gaps in the
+/// sound). When the two groups are equally big, the ones without sound are
+/// listed. Empty if all videos have the same tracks.
+fn find_sound_mismatch(movies: &[LoadedMovie], originals: &[(String, PathBuf)]) -> Vec<BrokenVideo> {
+    let mut counts: Vec<(usize, usize)> = Vec::new(); // (tracks, how many videos)
+    for movie in movies {
+        match counts.iter_mut().find(|(tracks, _)| *tracks == movie.tracks.len()) {
+            Some(entry) => entry.1 += 1,
+            None => counts.push((movie.tracks.len(), 1)),
+        }
+    }
+    if counts.len() < 2 {
+        return Vec::new();
+    }
+    let (wanted, how_many) = counts
         .iter()
-        .take(limit)
-        .map(|video| format!("  - {}: {}", video.name, video.reason))
-        .collect();
-    if broken.len() > limit {
-        shown.push(format!("  ... and {} more", broken.len() - limit));
-    }
-    let saved_note = match saved {
-        Ok(path) => format!(
-            "The full list of files to fix was saved to:\n{}",
-            path.display()
-        ),
-        Err(error) => format!("The list of files to fix could not be saved ({error})."),
-    };
-    BoxError::from(format!(
-        "{} of {total} video(s) could not be read, so nothing was shuffled:\n{}\n\n{saved_note}",
-        broken.len(),
-        shown.join("\n")
-    ))
+        .copied()
+        .max_by_key(|&(tracks, n)| (n, tracks))
+        .unwrap_or((0, 0));
+    let total = movies.len();
+    let wanted_audio = wanted.saturating_sub(1);
+    movies
+        .iter()
+        .enumerate()
+        .filter(|(_, movie)| movie.tracks.len() != wanted)
+        .map(|(i, movie)| {
+            let audio = movie.tracks.len().saturating_sub(1);
+            let reason = if audio == 0 {
+                format!(
+                    "This video has no sound, but {how_many} of the {total} videos do. Videos \
+                     with and without sound cannot be joined."
+                )
+            } else if wanted_audio == 0 {
+                format!(
+                    "This video has sound, but {how_many} of the {total} videos have none. \
+                     Videos with and without sound cannot be joined."
+                )
+            } else {
+                format!(
+                    "This video has {audio} audio track(s), but {how_many} of the {total} videos \
+                     have {wanted_audio}."
+                )
+            };
+            BrokenVideo {
+                name: movie.name.clone(),
+                path: originals[i].1.clone(),
+                reason,
+            }
+        })
+        .collect()
 }
 
 /// `<stem>.<ext>` in `dir`, or `<stem> (2).<ext>`, `<stem> (3).<ext>` ... if that
@@ -4211,18 +4978,18 @@ fn combine_slot(
     })
 }
 
-/// A new `edts` (edit list) payload that shows the whole track: the start delay
-/// of the original list is kept, empty edits and the old lengths are dropped.
-fn rebuilt_edts(old: &[u8], duration: u64) -> Option<Vec<u8>> {
+/// The start of an edit list (`edts` payload): the length of the empty entries
+/// at its beginning (movie ticks) and the media time the first real one shows.
+fn read_edts(edts: &[u8]) -> Option<(u64, i64)> {
     let mut pos = 0usize;
     let mut elst: Option<&[u8]> = None;
-    while pos + 8 <= old.len() {
-        let size = u32_at(old, pos).ok()? as usize;
-        if size < 8 || pos + size > old.len() {
+    while pos + 8 <= edts.len() {
+        let size = u32_at(edts, pos).ok()? as usize;
+        if size < 8 || pos + size > edts.len() {
             return None;
         }
-        if &old[pos + 4..pos + 8] == b"elst" {
-            elst = Some(&old[pos + 8..pos + size]);
+        if &edts[pos + 4..pos + 8] == b"elst" {
+            elst = Some(&edts[pos + 8..pos + size]);
             break;
         }
         pos += size;
@@ -4231,35 +4998,53 @@ fn rebuilt_edts(old: &[u8], duration: u64) -> Option<Vec<u8>> {
     let version = *elst.first()?;
     let count = u32_at(elst, 4).ok()? as usize;
     let entry_len = if version == 1 { 20 } else { 12 };
-    let mut media_time = 0i64;
+    let mut empty = 0u64;
     for i in 0..count.min(64) {
         let at = 8 + i * entry_len;
-        let time = if version == 1 {
-            let b = slice_at(elst, at + 8, 8).ok()?;
-            i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+        let (length, time) = if version == 1 {
+            (u64_at(elst, at).ok()?, u64_at(elst, at + 8).ok()? as i64)
         } else {
-            u32_at(elst, at + 4).ok()? as i32 as i64
+            (u32_at(elst, at).ok()? as u64, u32_at(elst, at + 4).ok()? as i32 as i64)
         };
         if time >= 0 {
-            media_time = time;
-            break;
+            return Some((empty, time));
         }
+        empty = empty.saturating_add(length);
     }
-    let mut body: Vec<u8> = Vec::new();
-    if duration <= u32::MAX as u64 && media_time <= i32::MAX as i64 {
-        body.extend_from_slice(&[0, 0, 0, 0]);
-        push_u32(&mut body, 1);
-        push_u32(&mut body, duration as u32);
-        body.extend_from_slice(&(media_time as i32).to_be_bytes());
-    } else {
-        body.extend_from_slice(&[1, 0, 0, 0]);
-        push_u32(&mut body, 1);
-        body.extend_from_slice(&duration.to_be_bytes());
-        body.extend_from_slice(&media_time.to_be_bytes());
+    Some((empty, 0))
+}
+
+/// An `elst` box that waits for `empty` (left out if 0) and then shows
+/// `duration` (both in movie ticks) of the track from `media_time` on.
+fn elst_box(empty: u64, duration: u64, media_time: i64) -> Vec<u8> {
+    let mut entries = vec![(duration, media_time)];
+    if empty > 0 {
+        entries.insert(0, (empty, -1));
     }
-    body.extend_from_slice(&1u16.to_be_bytes()); // normal speed
-    body.extend_from_slice(&0u16.to_be_bytes());
-    Some(make_box(b"elst", &body))
+    let short = entries
+        .iter()
+        .all(|&(length, time)| length <= u32::MAX as u64 && time <= i32::MAX as i64);
+    let mut body: Vec<u8> = vec![if short { 0 } else { 1 }, 0, 0, 0];
+    push_u32(&mut body, entries.len() as u32);
+    for (length, time) in entries {
+        if short {
+            push_u32(&mut body, length as u32);
+            body.extend_from_slice(&(time as i32).to_be_bytes());
+        } else {
+            body.extend_from_slice(&length.to_be_bytes());
+            body.extend_from_slice(&time.to_be_bytes());
+        }
+        body.extend_from_slice(&1u16.to_be_bytes()); // normal speed
+        body.extend_from_slice(&0u16.to_be_bytes());
+    }
+    make_box(b"elst", &body)
+}
+
+/// A new `edts` (edit list) payload that shows the whole track: the start delay
+/// of the original list is kept, empty edits and the old lengths are dropped.
+fn rebuilt_edts(old: &[u8], duration: u64) -> Option<Vec<u8>> {
+    let (_, media_time) = read_edts(old)?;
+    Some(elst_box(0, duration, media_time))
 }
 
 /// Overwrite the duration field of an `mvhd`, `tkhd` or `mdhd`; the positions
@@ -4279,19 +5064,7 @@ fn set_duration_field(bytes: &mut [u8], v0: usize, v1: usize, value: u64) {
 /// video still describe that one video; give them the length of the combined
 /// movie, or players would stop playing after the first video's length.
 fn patch_movie_durations(template: &mut [Mp4Box], tracks: &[Track]) {
-    let mut movie_scale = 1000u32;
-    for b in template.iter() {
-        if &b.typ == b"mvhd" {
-            if let Body::Leaf(bytes) = &b.body {
-                let at = if bytes.first() == Some(&1) { 20 } else { 12 };
-                if let Ok(scale) = u32_at(bytes, at) {
-                    if scale > 0 {
-                        movie_scale = scale;
-                    }
-                }
-            }
-        }
-    }
+    let movie_scale = movie_timescale(template);
     let mut movie_end = 0u64;
     for (position, b) in template.iter_mut().enumerate() {
         if &b.typ != b"trak" {
@@ -4528,6 +5301,7 @@ fn combine_matroska(
             // differ in their codec setup: the setup is then sent inside the
             // stream where the clips change (see `ParamSwitch`).
             let in_band = slot == 0
+                && a.encoding.is_none()
                 && a.kind == 1
                 && a.codec == b.codec
                 && nal_length_size(a).is_some()
@@ -4537,6 +5311,7 @@ fn combine_matroska(
                 && a.display_width == b.display_width
                 && a.display_height == b.display_height;
             let same = a.codec == b.codec
+                && a.encoding == b.encoding
                 && (a.private == b.private || in_band)
                 && a.width == b.width
                 && a.height == b.height
@@ -4658,32 +5433,27 @@ fn letterbox(width: u32, height: u32) -> (u32, u32, u32, u32) {
     (scaled_w, scaled_h, x, y)
 }
 
-/// The size the first video of `path` is shown at (`None` if it has no video).
-fn picture_size(path: &Path) -> AppResult<Option<(u32, u32)>> {
-    let mut file = File::open(path)
-        .map_err(|e| BoxError::from(format!("Could not open {}: {e}", path.display())))?;
-    let len = file.metadata()?.len();
-    let describe = |e: BoxError| BoxError::from(format!("{}: {e}", path.display()));
-    if is_matroska(&mut file)? {
-        let (_, tracks) = scan_matroska(&mut file, len).map_err(describe)?;
-        Ok(tracks
-            .iter()
-            .find(|m| m.kind == 1 && !m.frames.is_empty())
-            .map(|m| {
-                if m.display_width > 0 && m.display_height > 0 {
-                    (m.display_width, m.display_height)
-                } else {
-                    (m.width, m.height)
-                }
-            }))
-    } else {
-        let (_, _, tracks, _) = load_mp4(&mut file, len).map_err(describe)?;
-        let entries = match tracks.first() {
-            Some(video) => split_stsd(&video.stsd).map_err(describe)?,
-            None => return Ok(None),
-        };
-        Ok(entries.first().and_then(|entry| entry_dimensions(entry)))
+/// Which videos have to be converted to a 1920x1080 frame (index and the size
+/// they are shown at): the ones that are smaller, and the ones a player has to
+/// turn, because a joined video can only be turned as a whole. If all of them
+/// are turned the same way and are equally big they fit together as they are.
+fn videos_to_convert(pictures: &[Option<Picture>]) -> Vec<(usize, (u32, u32))> {
+    let alike = pictures.windows(2).all(|pair| pair[0] == pair[1]);
+    let turned = |picture: &Picture| !picture.is_upright();
+    if alike && pictures.first().and_then(Option::as_ref).map_or(false, turned) {
+        return Vec::new();
     }
+    pictures
+        .iter()
+        .enumerate()
+        .filter_map(|(i, picture)| {
+            let picture = picture.as_ref()?;
+            let small = picture.shown.0 <= FULL_HD.0
+                && picture.shown.1 <= FULL_HD.1
+                && needs_full_hd(picture.coded);
+            (turned(picture) || small || needs_full_hd(picture.shown)).then_some((i, picture.shown))
+        })
+        .collect()
 }
 
 #[cfg(windows)]
@@ -4718,6 +5488,40 @@ fn find_ffmpeg() -> Option<PathBuf> {
         Ok(status) if status.success() => Some(PathBuf::from("ffmpeg")),
         _ => None,
     }
+}
+
+/// Runs a program and returns how it ended and what it wrote to its error
+/// output. If the run is cancelled the program is stopped.
+fn run_until_cancelled(command: &mut Command) -> io::Result<(process::ExitStatus, Vec<u8>)> {
+    let mut child = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Read on the side, so a program that writes a lot never has to wait.
+    let mut pipe = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        if let Some(pipe) = pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut text);
+        }
+        text
+    });
+    let ended = loop {
+        if is_cancelled() {
+            break Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(error) => break Err(error),
+        }
+    };
+    if ended.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let text = reader.join().unwrap_or_default();
+    ended.map(|status| (status, text))
 }
 
 /// Re-encode `input` as a 1920x1080 Matroska video: the picture keeps its own
@@ -4759,11 +5563,15 @@ fn make_full_hd(
         .arg(output)
         .stdin(Stdio::null());
     hide_window(&mut command);
-    let result = command
-        .output()
-        .map_err(|e| BoxError::from(format!("Could not start FFmpeg ({}): {e}", ffmpeg.display())))?;
-    if !result.status.success() {
-        let text = String::from_utf8_lossy(&result.stderr);
+    let (status, errors) = run_until_cancelled(&mut command).map_err(|e| {
+        if is_cancelled() {
+            BoxError::from(Cancelled)
+        } else {
+            BoxError::from(format!("Could not run FFmpeg ({}): {e}", ffmpeg.display()))
+        }
+    })?;
+    if !status.success() {
+        let text = String::from_utf8_lossy(&errors);
         let tail: Vec<&str> = text.lines().rev().take(6).collect();
         let tail: Vec<&str> = tail.into_iter().rev().collect();
         return Err(format!(
@@ -4817,26 +5625,14 @@ fn shuffle_folder(
     // *all* the ones that cannot instead of stopping at the first. If there
     // are any, nothing is shuffled: a list of the files to fix is written to
     // the output folder.
-    let broken = find_broken_videos(&found.videos);
+    let failures = FailureList::new(output, &folder, found.videos.len(), &found.unreadable)?;
+    let (checked, broken) = check_videos(&found.videos);
+    check_cancelled()?;
     let _ = take_report();
     if !broken.is_empty() {
-        let report_dir = match &output {
-            FolderOutput::Folder(dir) => absolutize(dir)?,
-            FolderOutput::File(path) => absolutize(path)?
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| folder.clone()),
-        };
-        return Err(report_broken_videos(
-            &report_dir,
-            &folder,
-            found.videos.len(),
-            &broken,
-            &found.unreadable,
-        ));
+        return Err(failures.write("checking that every video can be read", &broken, None));
     }
 
-    let paths: Vec<PathBuf> = found.videos.iter().map(|(_, path)| path.clone()).collect();
     let mut notes: Vec<String> = Vec::new();
     if found.subfolders > 0 {
         notes.push(format!(
@@ -4863,26 +5659,39 @@ fn shuffle_folder(
         ));
     }
 
+    let cut_short: Vec<&str> = found
+        .videos
+        .iter()
+        .zip(&checked)
+        .filter(|(_, check)| check.cut_short)
+        .map(|((name, _), _)| name.as_str())
+        .collect();
+    if !cut_short.is_empty() {
+        notes.push(format!(
+            "Cut short, so probably not copied or downloaded completely (the part that is there \
+             was used): {}.",
+            cut_short.join(", ")
+        ));
+    }
+
     // Videos smaller than 1080p are re-encoded into a 1920x1080 black frame (the
     // picture keeps its own size and is not upscaled), so every picture in the
     // result has the same size. A player has to start the
     // picture over (and VLC shows the file name and control bar again) every
     // time the picture size changes, and nothing but re-encoding can avoid that.
+    // The same goes for videos that are turned differently (`videos_to_convert`).
+    let pictures: Vec<Option<Picture>> = checked.iter().map(|check| check.picture).collect();
     let mut videos: Vec<(String, PathBuf)> = found.videos.clone();
     let mut converted_folder: Option<TempFolder> = None;
     if full_hd {
-        let mut small: Vec<(usize, (u32, u32))> = Vec::new();
-        for (i, (_, path)) in videos.iter().enumerate() {
-            if let Some(size) = picture_size(path)? {
-                if needs_full_hd(size) {
-                    small.push((i, size));
-                }
-            }
-        }
+        let small = videos_to_convert(&pictures);
+        // Every video that cannot be converted is collected, so that one list
+        // names all of them instead of the run stopping at the first.
+        let mut failed: Vec<BrokenVideo> = Vec::new();
         if !small.is_empty() {
             let ffmpeg = find_ffmpeg().ok_or_else(|| {
                 BoxError::from(format!(
-                    "{} of the videos are smaller than 1920x1080. Putting them in a 1080p black \
+                    "{} of the videos are smaller than 1920x1080 or turned (filmed upright). Putting them in a 1080p black \
                      frame (no upscaling) means re-encoding them, and that needs FFmpeg: put ffmpeg.exe in the \
                      same folder as this program, or install FFmpeg so it is found on the PATH \
                      (https://ffmpeg.org/download.html).",
@@ -4904,6 +5713,8 @@ fn shuffle_folder(
             let guard = TempFolder(temp.clone());
             let total = small.len();
             for (n, &(i, size)) in small.iter().enumerate() {
+                check_cancelled()?;
+                set_progress(format!("Converting video {} of {total} to 1080p", n + 1));
                 println!(
                     "Converting {} of {total} to {}x{}: {} ({}x{})",
                     n + 1,
@@ -4914,8 +5725,19 @@ fn shuffle_folder(
                     size.1
                 );
                 let target = temp.join(format!("{i:05}.mkv"));
-                make_full_hd(&ffmpeg, &videos[i].1, &target, size, chunk)?;
-                videos[i].1 = target;
+                let made = make_full_hd(&ffmpeg, &videos[i].1, &target, size, chunk).and_then(|_| {
+                    check_video_safely(&target).map_err(|e| {
+                        BoxError::from(format!("FFmpeg made a 1080p copy that cannot be read: {e}"))
+                    })
+                });
+                match made {
+                    Ok(_) => videos[i].1 = target,
+                    Err(error) => failed.push(BrokenVideo {
+                        name: videos[i].0.clone(),
+                        path: videos[i].1.clone(),
+                        reason: error.to_string(),
+                    }),
+                }
             }
             let names: Vec<&str> = small.iter().map(|&(i, _)| videos[i].0.as_str()).take(8).collect();
             let more = if total > names.len() {
@@ -4924,7 +5746,7 @@ fn shuffle_folder(
                 String::new()
             };
             notes.push(format!(
-                "{total} video(s) smaller than {}x{} were placed at their own size in a {}x{} \
+                "{total} video(s) smaller than {}x{} or turned were placed upright in a {}x{} \
                  black frame, not upscaled (re-encoded with FFmpeg, sound copied as it was): {}{more}.",
                 FULL_HD.0,
                 FULL_HD.1,
@@ -4934,32 +5756,133 @@ fn shuffle_folder(
             ));
             converted_folder = Some(guard);
         }
+        if !failed.is_empty() {
+            return Err(failures.write(
+                "preparing the small videos for the 1080p frame",
+                &failed,
+                None,
+            ));
+        }
+    }
+    let turns = |p: &Option<Picture>| p.map_or(UPRIGHT, |p| p.turn);
+    if !full_hd && pictures.iter().any(|p| turns(p) != turns(&pictures[0])) {
+        notes.push(String::from(
+            "The videos are not all turned the same way (some were filmed upright, some \
+             sideways). They all get the direction of the first one, so some will be shown on \
+             their side. Run without --keep-sizes to correct that.",
+        ));
     }
     let _keep_until_done = converted_folder;
+
+    // Everything from here on (opening, joining, shuffling, writing) runs in
+    // `join_and_shuffle`. If it fails, or panics, the videos are checked once
+    // more, and if some of them are to blame they are listed in the output
+    // folder as well.
+    let late = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        join_and_shuffle(
+            &folder,
+            chunk,
+            output,
+            seed,
+            &videos,
+            &found.videos,
+            notes,
+            &failures,
+        )
+    }));
+    let error: BoxError = match late {
+        Ok(Ok(done)) => return Ok(done),
+        Ok(Err(error)) => error,
+        Err(_) => BoxError::from(
+            "The shuffler stopped unexpectedly. One of the videos may use an MP4 or MKV layout \
+             this tool does not support.",
+        ),
+    };
+    if is_cancelled() {
+        return Err(BoxError::from(Cancelled));
+    }
+    if error.downcast_ref::<FilesListed>().is_some()
+        || error.downcast_ref::<SettingsProblem>().is_some()
+    {
+        return Err(error);
+    }
+    let (_, broken) = check_videos(&found.videos);
+    let _ = take_report();
+    if broken.is_empty() {
+        return Err(error);
+    }
+    Err(failures.write(
+        "joining and shuffling the videos",
+        &broken,
+        Some(&error.to_string()),
+    ))
+}
+
+/// Everything after the videos have been checked (and the small ones put in a
+/// 1080p frame): open them all, join them, shuffle and write the result.
+/// `videos` are the files to join (a converted copy for a small video);
+/// `originals` are the same videos as they are in the folder, which is what the
+/// list of files to fix names.
+#[allow(clippy::too_many_arguments)]
+fn join_and_shuffle(
+    folder: &Path,
+    chunk: f64,
+    output: FolderOutput,
+    seed: Option<u64>,
+    videos: &[(String, PathBuf)],
+    originals: &[(String, PathBuf)],
+    mut notes: Vec<String>,
+    failures: &FailureList,
+) -> AppResult<ShuffleOutcome> {
+    let paths: Vec<PathBuf> = originals.iter().map(|(_, path)| path.clone()).collect();
+
+    set_progress(String::from("Joining the videos"));
 
     // Open everything and see what each file is.
     let mut opened: Vec<OpenedVideo> = Vec::new();
     let mut bases: Vec<u64> = Vec::new();
     let mut next_base = 0u64;
-    for (name, path) in &videos {
-        let mut file = File::open(path)
-            .map_err(|e| BoxError::from(format!("Could not open {}: {e}", path.display())))?;
-        let len = file.metadata()?.len();
-        let matroska = is_matroska(&mut file)
-            .map_err(|e| BoxError::from(format!("Could not read {}: {e}", path.display())))?;
-        drop(file); // opened again when it is read, so only one file is open at a time
-        bases.push(next_base);
-        next_base += len;
-        opened.push(OpenedVideo {
-            name: name.clone(),
-            path: path.clone(),
-            len,
-            matroska,
-        });
+    let mut unopened: Vec<BrokenVideo> = Vec::new();
+    for (i, (name, path)) in videos.iter().enumerate() {
+        // The file is closed again at the end of this block; it is opened again
+        // when it is read, so only one file is open at a time.
+        let looked = File::open(path)
+            .map_err(|e| format!("Could not open this file: {e}"))
+            .and_then(|mut file| {
+                let len = file
+                    .metadata()
+                    .map_err(|e| format!("Could not read the size of this file: {e}"))?
+                    .len();
+                let matroska = is_matroska(&mut file)
+                    .map_err(|e| format!("Could not read this file: {e}"))?;
+                Ok((len, matroska))
+            });
+        match looked {
+            Ok((len, matroska)) => {
+                bases.push(next_base);
+                next_base += len;
+                opened.push(OpenedVideo {
+                    name: name.clone(),
+                    path: path.clone(),
+                    len,
+                    matroska,
+                });
+            }
+            Err(reason) => unopened.push(BrokenVideo {
+                name: name.clone(),
+                path: originals[i].1.clone(),
+                reason,
+            }),
+        }
+    }
+    if !unopened.is_empty() {
+        return Err(failures.write("opening the videos", &unopened, None));
     }
     let all_matroska = opened.iter().all(|o| o.matroska);
-    let all_webm = paths.iter().all(|p| {
-        p.extension()
+    // Not the originals: a WebM video that was converted is H.264 by now, which
+    // a WebM file cannot hold.
+    let all_webm = videos.iter().all(|(_, path)| {
+        path.extension()
             .map_or(false, |e| e.to_string_lossy().eq_ignore_ascii_case("webm"))
     });
 
@@ -4975,11 +5898,10 @@ fn shuffle_folder(
     };
     let strict = matches!(requested.as_deref(), Some("mkv") | Some("webm"));
     if strict && !all_matroska {
-        return Err(
+        return Err(settings_problem(
             "MP4/MOV videos can only be written as an MP4 file, so please give the output a .mp4 \
-             name (or put only MKV/WebM videos in the folder)."
-                .into(),
-        );
+             name (or put only MKV/WebM videos in the folder).",
+        ));
     }
     let try_matroska = strict || (requested.is_none() && all_matroska);
 
@@ -5000,7 +5922,9 @@ fn shuffle_folder(
     let check_output = |path: &Path| -> AppResult<()> {
         for p in &paths {
             if same_file(p, path) {
-                return Err("The output file must not be one of the videos being combined.".into());
+                return Err(settings_problem(
+                    "The output file must not be one of the videos being combined.",
+                ));
             }
         }
         if let Some(parent) = path.parent() {
@@ -5073,11 +5997,10 @@ fn shuffle_folder(
             }
             Err(reason) => {
                 if strict {
-                    return Err(format!(
+                    return Err(settings_problem(format!(
                         "These MKV files cannot be joined into one MKV: {reason}. Give the output a \
                          .mp4 name to join them as an MP4 instead (only the first audio track is kept)."
-                    )
-                    .into());
+                    )));
                 }
                 notes.push(format!(
                     "The MKV files are not built the same way ({reason}), so the result is an MP4 \
@@ -5090,29 +6013,51 @@ fn shuffle_folder(
     // MP4 route: every video is read into the MP4 model and the tracks are
     // appended to each other.
     let mut movies: Vec<LoadedMovie> = Vec::new();
+    let mut unreadable: Vec<BrokenVideo> = Vec::new();
     for (i, o) in opened.iter().enumerate() {
-        let mut file = File::open(&o.path)
-            .map_err(|e| BoxError::from(format!("Could not open {}: {e}", o.path.display())))?;
-        let loaded = if o.matroska {
-            read_matroska(&mut file, o.len)
-        } else {
-            load_mp4(&mut file, o.len)
+        let loaded = File::open(&o.path)
+            .map_err(|e| format!("Could not open this file: {e}"))
+            .and_then(|mut file| {
+                if o.matroska {
+                    read_matroska(&mut file, o.len)
+                } else {
+                    load_mp4(&mut file, o.len)
+                }
+                .map_err(|e| e.to_string())
+            });
+        match loaded {
+            Ok((ftyp, moov, tracks, skipped)) => movies.push(LoadedMovie {
+                name: o.name.clone(),
+                ftyp,
+                moov,
+                tracks,
+                skipped,
+                base: bases[i],
+            }),
+            Err(reason) => unreadable.push(BrokenVideo {
+                name: o.name.clone(),
+                path: originals[i].1.clone(),
+                reason,
+            }),
         }
-        .map_err(|e| BoxError::from(format!("{}: {e}", o.name)))?;
-        let (ftyp, moov, tracks, skipped) = loaded;
-        movies.push(LoadedMovie {
-            name: o.name.clone(),
-            ftyp,
-            moov,
-            tracks,
-            skipped,
-            base: bases[i],
-        });
     }
+    if !unreadable.is_empty() {
+        return Err(failures.write("reading the videos for the MP4 result", &unreadable, None));
+    }
+    // One note covers what reading each MKV had to say about its sound tracks.
+    let _ = take_report();
     if opened.iter().any(|o| o.matroska) {
         notes.push(String::from(
             "MKV/WebM videos were converted to MP4: only the first audio track of each is kept, \
              and audio that an MP4 cannot hold is left out.",
+        ));
+    }
+    let mismatched = find_sound_mismatch(&movies, originals);
+    if !mismatched.is_empty() {
+        return Err(failures.write(
+            "joining the videos (some have sound and some do not)",
+            &mismatched,
+            None,
         ));
     }
     let (ftyp, moov, tracks, skipped) = combine_movies(movies, &mut notes)?;
@@ -5289,14 +6234,18 @@ fn main() {
 #[cfg(windows)]
 #[allow(non_snake_case)]
 mod gui {
-    use super::{shuffle_folder, shuffle_video, take_report, FolderOutput, ShuffleOutcome};
+    use super::{
+        set_job, shuffle_folder, shuffle_video, take_report, Cancelled, FolderOutput, Job,
+        ShuffleOutcome,
+    };
     use std::cell::{Cell, RefCell};
     use std::ffi::{c_void, OsStr, OsString};
     use std::mem::size_of;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
-    use std::time::Instant;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     const TITLE: &str = "MP4 Shuffler";
 
@@ -5548,6 +6497,8 @@ mod gui {
     const WS_CAPTION: u32 = 0x00C0_0000;
     const WS_SYSMENU: u32 = 0x0008_0000;
     const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+    /// Show `&` in a label as it is (file names can have one).
+    const SS_NOPREFIX: u32 = 0x0080;
     const ES_CENTER: u32 = 0x0001;
     const ES_AUTOHSCROLL: u32 = 0x0080;
     const ES_READONLY: u32 = 0x0800;
@@ -5596,6 +6547,7 @@ mod gui {
     const ID_MUTED: i32 = 202;
     const ID_STATUS: i32 = 203;
     const ID_FIELD: i32 = 204;
+    const ID_SUBTITLE: i32 = 205;
     const TIMER_ID: usize = 1;
 
     // ----- Colours (0x00BBGGRR) ------------------------------------------------
@@ -5640,6 +6592,10 @@ mod gui {
         /// True while a whole folder is being combined and shuffled.
         folder_mode: bool,
         started: Option<Instant>,
+        /// The run in progress: what it is doing, and the way to stop it.
+        job: Arc<Job>,
+        /// The window closes as soon as the cancelled run has cleaned up.
+        closing: bool,
         /// Colour of the status line: 0 normal, 1 success, 2 error.
         tone: u8,
     }
@@ -5694,6 +6650,9 @@ mod gui {
     fn is_busy() -> bool {
         STATE.with(|state| state.borrow().busy)
     }
+
+    /// What the worker thread hands back: `None` if it was cancelled.
+    type RunResult = Result<Option<ShuffleOutcome>, String>;
 
     // ----- Small safe wrappers -----------------------------------------------
 
@@ -5808,7 +6767,8 @@ mod gui {
         enable(ui.browse_input_folder, !busy);
         enable(ui.browse_folder, !busy);
         enable(ui.chunk_edit, !busy);
-        enable(ui.shuffle, !busy);
+        // While a video is being shuffled the same button stops it.
+        set_text(ui.shuffle, if busy { "Cancel" } else { "Shuffle" });
     }
 
     // ----- File and folder pickers ---------------------------------------------
@@ -5990,6 +6950,14 @@ mod gui {
         STATE.with(|state| state.borrow_mut().folder = Some(path));
     }
 
+    /// Ask the run to stop; it cleans up and then reports back as usual.
+    fn cancel_run(ui: Handles) {
+        STATE.with(|state| state.borrow().job.cancel());
+        enable(ui.shuffle, false);
+        set_status(ui, "Cancelling and cleaning up…", 0);
+    }
+
+    /// The Shuffle button, which is the Cancel button during a run.
     fn on_shuffle(owner: Hwnd) {
         let ui = match handles() {
             Some(ui) => ui,
@@ -6000,6 +6968,14 @@ mod gui {
             (state.input.clone(), state.folder.clone(), state.busy)
         });
         if busy {
+            // Holding Enter to start should not cancel right away.
+            let settled = STATE.with(|state| {
+                let started = state.borrow().started;
+                started.map_or(true, |start| start.elapsed() > Duration::from_secs(1))
+            });
+            if settled {
+                cancel_run(ui);
+            }
             return;
         }
 
@@ -6061,9 +7037,11 @@ mod gui {
 
         let output = unique_output_path(&folder, &input);
 
+        let job = Arc::new(Job::default());
         STATE.with(|state| {
             let mut state = state.borrow_mut();
             state.busy = true;
+            state.job = Arc::clone(&job);
             state.folder_mode = folder_mode;
             state.started = Some(Instant::now());
         });
@@ -6087,6 +7065,7 @@ mod gui {
         // Raw window handles cannot cross threads, so pass the value as a number.
         let window = owner as usize;
         std::thread::spawn(move || {
+            set_job(job);
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if folder_mode {
                     // Every video in the folder is joined first, then the
@@ -6103,8 +7082,9 @@ mod gui {
                     )
                 }
             }));
-            let result: Result<ShuffleOutcome, String> = match outcome {
-                Ok(Ok(done)) => Ok(done),
+            let result: RunResult = match outcome {
+                Ok(Ok(done)) => Ok(Some(done)),
+                Ok(Err(error)) if error.downcast_ref::<Cancelled>().is_some() => Ok(None),
                 Ok(Err(error)) => Err(error.to_string()),
                 Err(_) => Err(String::from(
                     "The shuffler stopped unexpectedly. The video may use an MP4 or MKV layout this tool does not support.",
@@ -6119,15 +7099,15 @@ mod gui {
     }
 
     fn on_timer() {
-        let (busy, folder_mode, seconds) = STATE.with(|state| {
+        let (busy, folder_mode, seconds, job) = STATE.with(|state| {
             let state = state.borrow();
             let seconds = match state.started {
                 Some(start) => start.elapsed().as_secs(),
                 None => 0,
             };
-            (state.busy, state.folder_mode, seconds)
+            (state.busy, state.folder_mode, seconds, Arc::clone(&state.job))
         });
-        if !busy {
+        if !busy || job.is_cancelled() {
             return;
         }
         if let Some(ui) = handles() {
@@ -6136,11 +7116,11 @@ mod gui {
             } else {
                 "Shuffling…"
             };
-            set_status(
-                ui,
-                &format!("{verb} {seconds} s\r\nPlease wait. Large videos can take a while."),
-                0,
-            );
+            let mut step = job.progress();
+            if step.is_empty() {
+                step.push_str("Please wait. Large videos can take a while.");
+            }
+            set_status(ui, &format!("{verb} {seconds} s\r\n{step}"), 0);
         }
     }
 
@@ -6148,24 +7128,35 @@ mod gui {
         if lparam == 0 {
             return;
         }
-        let boxed = unsafe { Box::from_raw(lparam as *mut Result<ShuffleOutcome, String>) };
+        let boxed = unsafe { Box::from_raw(lparam as *mut RunResult) };
         let result = *boxed;
 
         unsafe {
             KillTimer(owner, TIMER_ID);
         }
-        STATE.with(|state| {
+        let closing = STATE.with(|state| {
             let mut state = state.borrow_mut();
             state.busy = false;
             state.started = None;
+            state.closing
         });
+        if closing {
+            destroy_window(owner);
+            return;
+        }
         let ui = handles();
         if let Some(ui) = ui {
             set_busy_ui(ui, false);
+            enable(ui.shuffle, true);
         }
 
         match result {
-            Ok(done) => {
+            Ok(None) => {
+                if let Some(ui) = ui {
+                    set_status(ui, "Cancelled. Nothing was saved.", 0);
+                }
+            }
+            Ok(Some(done)) => {
                 let path = done.path;
                 let summary = if done.videos > 1 {
                     format!("{} videos were combined into one and shuffled.", done.videos)
@@ -6211,15 +7202,30 @@ mod gui {
         }
     }
 
+    /// True if the window can close now. During a run it asks first, and then
+    /// closes by itself once the run has stopped and removed its files.
     fn confirm_close(owner: Hwnd) -> bool {
+        // Closing a second time does not wait for the clean-up.
+        if !is_busy() || STATE.with(|state| state.borrow().closing) {
+            return true;
+        }
+        let quit = message(
+            owner,
+            "A video is still being shuffled.\n\nIf you quit now, nothing is saved.\n\nQuit anyway?",
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+        ) == IDYES;
+        if !quit {
+            return false;
+        }
+        // The run may have finished while the question was open.
         if !is_busy() {
             return true;
         }
-        message(
-            owner,
-            "A video is still being shuffled.\n\nIf you quit now, the unfinished file is not completed (a leftover .part file may stay in the output folder).\n\nQuit anyway?",
-            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-        ) == IDYES
+        STATE.with(|state| state.borrow_mut().closing = true);
+        if let Some(ui) = handles() {
+            cancel_run(ui);
+        }
+        false
     }
 
     // ----- Painting ------------------------------------------------------------
@@ -6356,7 +7362,8 @@ mod gui {
         let id = unsafe { GetDlgCtrlID(control as Hwnd) };
         let tone = STATE.with(|state| state.borrow().tone);
         let (text, back, brush) = match id {
-            ID_TITLE => (WHITE, BG, theme.background),
+            ID_TITLE => (WHITE, HEADER, theme.header),
+            ID_SUBTITLE => (MUTED, HEADER, theme.header),
             ID_STATUS => {
                 let color = match tone {
                     1 => GOOD,
@@ -6649,7 +7656,7 @@ mod gui {
             "Cut at keyframes, shuffle, stitch back together. No re-encoding.",
             0,
             at(24, 48, 532, 20),
-            ID_MUTED,
+            ID_SUBTITLE,
             font_small,
         );
 
@@ -6759,7 +7766,7 @@ mod gui {
             window,
             "STATIC",
             "Ready. Choose a video (or a whole folder of videos, subfolders included) and a save folder, set the chunk length, then press Shuffle.",
-            0,
+            SS_NOPREFIX,
             at(24, 404, 532, 52),
             ID_STATUS,
             font,
@@ -6855,6 +7862,20 @@ mod tests {
             let shuffled = shuffle_segments(original.clone(), Some(seed)).unwrap();
             assert_eq!(shuffled.len(), original.len());
             assert!(shuffled.iter().zip(&original).all(|(a, b)| a != b));
+        }
+    }
+
+    #[test]
+    fn clashing_neighbours_are_separated() {
+        for seed in 0..200u64 {
+            let mut order = shuffle_segments((0..12).collect(), Some(seed)).unwrap();
+            // Two pairs that must not follow each other.
+            let clash = |a: usize, b: usize| (a, b) == (0, 11) || (a, b) == (3, 7);
+            trade_places(&mut order, clash);
+            assert!(order.windows(2).all(|w| !clash(w[0], w[1])), "{order:?}");
+            assert!(order.iter().enumerate().all(|(i, &item)| i != item), "{order:?}");
+            order.sort_unstable();
+            assert_eq!(order, (0..12).collect::<Vec<usize>>());
         }
     }
 
@@ -7024,7 +8045,7 @@ mod tests {
             channels: 0,
             bit_depth: 0,
             language: String::from("und"),
-            encoded: false,
+            encoding: None,
             raw: Vec::new(),
             frames: vec![frame(0, true), frame(3, false), frame(1, false), frame(2, false)],
         };
@@ -7535,6 +8556,128 @@ mod tests {
         let _ = fs::remove_dir_all(&out);
     }
 
+    #[test]
+    fn the_list_of_files_to_fix_names_the_stage_and_every_reason() {
+        let root = env::temp_dir().join(format!("shuffler_list_{}", process::id()));
+        let out = root.join("out");
+        let _ = fs::remove_dir_all(&root);
+        let folder = root.join("My Videos");
+        let broken: Vec<BrokenVideo> = (0..7)
+            .map(|i| BrokenVideo {
+                name: format!("clip{i}.mp4"),
+                path: folder.join(format!("clip{i}.mp4")),
+                reason: String::from("line one\nline two"),
+            })
+            .collect();
+        let skipped = vec![String::from("Private (access denied)")];
+        let list =
+            FailureList::new(FolderOutput::Folder(out.as_path()), folder.as_path(), 10, &skipped)
+                .unwrap();
+
+        let error = list.write("converting", &broken, Some("it broke"));
+        assert!(error.downcast_ref::<FilesListed>().is_some());
+        let error = error.to_string();
+        assert!(error.contains("7 of 10"), "{error}");
+        // The window shows five, each on one line; the file has all of them.
+        assert!(error.contains("line one line two"), "{error}");
+        assert!(error.contains("... and 2 more"), "{error}");
+
+        let files: Vec<PathBuf> = fs::read_dir(&out).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            files[0].file_name().and_then(|n| n.to_str()),
+            Some("My Videos_files_to_fix.txt")
+        );
+        let text = fs::read_to_string(&files[0]).unwrap().replace("\r\n", "\n");
+        for i in 0..7 {
+            assert!(text.contains(&format!("clip{i}.mp4")), "{text}");
+        }
+        assert!(text.contains("Stopped: converting"), "{text}");
+        assert!(text.contains("Error:   it broke"), "{text}");
+        assert!(text.contains("line one\n              line two"), "{text}");
+        assert!(text.contains("Private (access denied)"), "{text}");
+
+        // A second failure never replaces the first list.
+        list.write("converting", &broken, None);
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_list_goes_next_to_a_chosen_output_file() {
+        let root = env::temp_dir().join(format!("shuffler_list_file_{}", process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let target = root.join("results").join("mix.mp4");
+        let folder = root.join("videos");
+        let list = FailureList::new(FolderOutput::File(target.as_path()), folder.as_path(), 1, &[])
+            .unwrap();
+        assert_eq!(list.dir, root.join("results"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn videos_with_and_without_sound_are_all_listed() {
+        let with_sound = |name: &str| {
+            let mut m = movie(name, 1000, 0, 0, 4, 40);
+            m.tracks.push(audio_track(1000, vec![0, 40]));
+            m
+        };
+        let silent = |name: &str| movie(name, 1000, 0, 0, 4, 40);
+        let originals: Vec<(String, PathBuf)> = (0..14)
+            .map(|i| (format!("v{i}.mp4"), PathBuf::from(format!("/x/v{i}.mp4"))))
+            .collect();
+
+        // All alike: nothing to report.
+        let same = vec![with_sound("v0.mp4"), with_sound("v1.mp4")];
+        assert!(find_sound_mismatch(&same, &originals).is_empty());
+        let same = vec![silent("v0.mp4"), silent("v1.mp4")];
+        assert!(find_sound_mismatch(&same, &originals).is_empty());
+
+        // Most have sound: every silent one is listed, however many there are
+        // (the old message named five at most).
+        let movies: Vec<LoadedMovie> = (0..14)
+            .map(|i| {
+                if i < 8 {
+                    with_sound(&format!("v{i}.mp4"))
+                } else {
+                    silent(&format!("v{i}.mp4"))
+                }
+            })
+            .collect();
+        let found = find_sound_mismatch(&movies, &originals);
+        let names: Vec<&str> = found.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, vec!["v8.mp4", "v9.mp4", "v10.mp4", "v11.mp4", "v12.mp4", "v13.mp4"]);
+        assert_eq!(found[0].path, PathBuf::from("/x/v8.mp4"));
+        assert!(found[0].reason.contains("no sound"), "{}", found[0].reason);
+        assert!(found[0].reason.contains("8 of the 14"), "{}", found[0].reason);
+
+        // Most are silent: the ones with sound are listed.
+        let movies = vec![silent("v0.mp4"), with_sound("v1.mp4"), silent("v2.mp4")];
+        let found = find_sound_mismatch(&movies, &originals);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "v1.mp4");
+        assert!(found[0].reason.contains("has sound"), "{}", found[0].reason);
+
+        // Equal groups: the silent ones are the ones to fix.
+        let movies = vec![with_sound("v0.mp4"), silent("v1.mp4"), with_sound("v2.mp4"), silent("v3.mp4")];
+        let names: Vec<String> = find_sound_mismatch(&movies, &originals)
+            .into_iter()
+            .map(|b| b.name)
+            .collect();
+        assert_eq!(names, vec!["v1.mp4", "v3.mp4"]);
+    }
+
+    #[test]
+    fn data_that_runs_past_the_end_of_the_file_is_noticed() {
+        assert!(check_data_fits([10u64, 99, 100].into_iter(), 3, 100).is_ok());
+        let error = check_data_fits([10u64, 101, 500].into_iter(), 3, 100)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("2 of 3"), "{error}");
+        assert!(error.contains("cut short"), "{error}");
+        assert!(check_data_fits(std::iter::empty(), 0, 100).is_ok());
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_link_back_up_the_tree_does_not_loop_forever() {
@@ -7591,7 +8734,7 @@ mod tests {
             channels: 0,
             bit_depth: 0,
             language: String::from("und"),
-            encoded: false,
+            encoding: None,
             raw: Vec::new(),
             frames: Vec::new(),
         }
@@ -7628,6 +8771,45 @@ mod tests {
     }
 
     #[test]
+    fn turned_and_stretched_pictures_are_measured_as_they_are_shown() {
+        let turned = [0, 0x0001_0000, -0x0001_0000, 0];
+        let phone = Picture::new((1920, 1080), (1920, 1080), turned);
+        assert_eq!(phone.shown, (1080, 1920));
+        assert!(!phone.is_upright());
+        let full = Picture::new((1920, 1080), (1920, 1080), UPRIGHT);
+        // Mixed: only the turned one is converted. All alike: none.
+        assert_eq!(videos_to_convert(&[Some(full), Some(phone)]), vec![(1, (1080, 1920))]);
+        assert!(videos_to_convert(&[Some(phone), Some(phone)]).is_empty());
+        assert!(videos_to_convert(&[Some(full), Some(full), None]).is_empty());
+        // A widescreen DVD, once with its size and once with only its shape.
+        assert_eq!(Picture::new((720, 576), (1024, 576), UPRIGHT).shown, (1024, 576));
+        assert_eq!(Picture::new((720, 576), (16, 9), UPRIGHT).shown, (1024, 576));
+        assert_eq!(Picture::new((640, 360), (0, 0), UPRIGHT).shown, (640, 360));
+        // Shown at 1920x1080 but stored smaller: does not join with real 1080p.
+        let wide = Picture::new((1440, 1080), (1920, 1080), UPRIGHT);
+        assert_eq!(videos_to_convert(&[Some(wide), Some(full)]), vec![(0, (1920, 1080))]);
+    }
+
+    #[test]
+    fn a_cancelled_run_stops_and_writes_no_list() {
+        let root = env::temp_dir().join(format!("shuffler_cancel_{}", process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("in")).unwrap();
+        fs::create_dir_all(root.join("out")).unwrap();
+        fs::write(root.join("in/a.mp4"), b"not a video").unwrap();
+        let job = Arc::new(Job::default());
+        job.cancel();
+        set_job(job);
+        let error = shuffle_folder(&root.join("in"), 3.0, FolderOutput::Folder(&root.join("out")), None, true)
+            .err()
+            .unwrap();
+        set_job(Arc::default());
+        assert!(error.downcast_ref::<Cancelled>().is_some());
+        assert_eq!(fs::read_dir(root.join("out")).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn small_pictures_keep_their_size_and_are_centred_in_the_1080p_frame() {
         // No upscaling: the picture keeps its own size, black fills the rest.
         assert_eq!(letterbox(640, 360), (640, 360, 640, 360));
@@ -7650,3 +8832,6 @@ mod tests {
         assert_eq!(letterbox(2560, 1080), (1920, 810, 0, 134));
     }
 }
+
+#[cfg(test)]
+mod e2e_tests;
