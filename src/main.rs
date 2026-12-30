@@ -6356,16 +6356,7 @@ mod gui {
     }
 
     #[repr(C)]
-    struct BrowseInfoW {
-        hwnd_owner: Hwnd,
-        pidl_root: *const c_void,
-        psz_display_name: *mut u16,
-        lpsz_title: *const u16,
-        ul_flags: u32,
-        lpfn: *mut c_void,
-        l_param: Lparam,
-        i_image: i32,
-    }
+    struct Guid(u32, u16, u16, [u8; 8]);
 
     // ----- Win32 functions ---------------------------------------------------
 
@@ -6462,14 +6453,25 @@ mod gui {
 
     #[link(name = "shell32")]
     unsafe extern "system" {
-        fn SHBrowseForFolderW(info: *mut BrowseInfoW) -> *mut c_void;
-        fn SHGetPathFromIDListW(pidl: *const c_void, path: *mut u16) -> Bool;
+        fn SHCreateItemFromParsingName(
+            path: *const u16,
+            context: *mut c_void,
+            interface: *const Guid,
+            item: *mut *mut c_void,
+        ) -> i32;
     }
 
     #[link(name = "ole32")]
     unsafe extern "system" {
         fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
         fn CoTaskMemFree(memory: *mut c_void);
+        fn CoCreateInstance(
+            class: *const Guid,
+            outer: *mut c_void,
+            context: u32,
+            interface: *const Guid,
+            object: *mut *mut c_void,
+        ) -> i32;
     }
 
     // ----- Win32 constants ---------------------------------------------------
@@ -6534,8 +6536,27 @@ mod gui {
     const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
     const OFN_EXPLORER: u32 = 0x0008_0000;
 
-    const BIF_RETURNONLYFSDIRS: u32 = 0x0000_0001;
-    const BIF_NEWDIALOGSTYLE: u32 = 0x0000_0040;
+    const CLSCTX_INPROC_SERVER: u32 = 1;
+    const FOS_NOCHANGEDIR: u32 = 0x0000_0008;
+    const FOS_PICKFOLDERS: u32 = 0x0000_0020;
+    const FOS_FORCEFILESYSTEM: u32 = 0x0000_0040;
+    const FOS_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const SIGDN_FILESYSPATH: u32 = 0x8005_8000;
+    /// What the folder dialog returns when it is closed without a choice.
+    const DIALOG_CANCELLED: i32 = 0x8007_04C7_u32 as i32;
+
+    const CLSID_FILE_OPEN_DIALOG: Guid =
+        Guid(0xDC1C_5A9C, 0xE88A, 0x4DDE, [0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7]);
+    const IID_FILE_OPEN_DIALOG: Guid =
+        Guid(0xD57C_7288, 0xD4AD, 0x4768, [0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60]);
+    const IID_SHELL_ITEM: Guid =
+        Guid(0x4382_6D1E, 0xE718, 0x42EE, [0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE]);
+    /// Made up for this program: Windows remembers the last place separately for
+    /// the folder with the videos and the folder to save into.
+    const INPUT_FOLDER_DIALOG: Guid =
+        Guid(0x6B1F_3C52, 0x8E0D, 0x4A71, [0x9C, 0x3E, 0x52, 0x1D, 0x7A, 0x90, 0x4F, 0x01]);
+    const OUTPUT_FOLDER_DIALOG: Guid =
+        Guid(0x6B1F_3C52, 0x8E0D, 0x4A71, [0x9C, 0x3E, 0x52, 0x1D, 0x7A, 0x90, 0x4F, 0x02]);
 
     /// The Shuffle button uses the id of IDOK, so pressing Enter presses it.
     const ID_SHUFFLE: i32 = 1;
@@ -6818,42 +6839,120 @@ mod gui {
         path_from_buffer(&buffer)
     }
 
-    fn pick_folder(owner: Hwnd) -> Option<PathBuf> {
-        pick_folder_titled(owner, "Choose the folder to save the shuffled video in")
+    fn pick_folder(owner: Hwnd, start: Option<&Path>) -> Option<PathBuf> {
+        let title = "Choose the folder to save the shuffled video in";
+        pick_folder_titled(owner, title, "Save here", &OUTPUT_FOLDER_DIALOG, start)
     }
 
-    fn pick_input_folder(owner: Hwnd) -> Option<PathBuf> {
-        pick_folder_titled(
-            owner,
-            "Choose the folder with the videos to combine and shuffle",
-        )
+    fn pick_input_folder(owner: Hwnd, start: Option<&Path>) -> Option<PathBuf> {
+        let title = "Choose the folder with the videos to combine and shuffle";
+        pick_folder_titled(owner, title, "Use this folder", &INPUT_FOLDER_DIALOG, start)
     }
 
-    fn pick_folder_titled(owner: Hwnd, text: &str) -> Option<PathBuf> {
-        let title = wide(text);
-        let mut display_name = vec![0u16; 260];
-        let mut info = BrowseInfoW {
-            hwnd_owner: owner,
-            pidl_root: null(),
-            psz_display_name: display_name.as_mut_ptr(),
-            lpsz_title: title.as_ptr(),
-            ul_flags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
-            lpfn: null_mut(),
-            l_param: 0,
-            i_image: 0,
-        };
+    /// A COM object, released again when this goes away.
+    struct Com(*mut c_void);
+
+    impl Com {
+        /// Function number `index` of the object's interface.
+        ///
+        /// Safety: `F` must be the type of that function.
+        unsafe fn method<F: Copy>(&self, index: usize) -> F {
+            unsafe {
+                let table = *(self.0 as *const *const *const c_void);
+                std::mem::transmute_copy(&*table.add(index))
+            }
+        }
+    }
+
+    impl Drop for Com {
+        fn drop(&mut self) {
+            unsafe {
+                let release: unsafe extern "system" fn(*mut c_void) -> u32 = self.method(2);
+                release(self.0);
+            }
+        }
+    }
+
+    /// The folder picker that looks like the Explorer, opened at `start` (or
+    /// where it was last used). `button` is the text of its OK button.
+    fn pick_folder_titled(
+        owner: Hwnd,
+        title: &str,
+        button: &str,
+        remember: &Guid,
+        start: Option<&Path>,
+    ) -> Option<PathBuf> {
+        match show_folder_dialog(owner, title, button, remember, start) {
+            Ok(path) => Some(path),
+            Err(DIALOG_CANCELLED) => None,
+            Err(code) => {
+                message(
+                    owner,
+                    &format!("The folder could not be chosen (Windows error 0x{code:08X})."),
+                    MB_OK | MB_ICONERROR,
+                );
+                None
+            }
+        }
+    }
+
+    fn show_folder_dialog(
+        owner: Hwnd,
+        title: &str,
+        button: &str,
+        remember: &Guid,
+        start: Option<&Path>,
+    ) -> Result<PathBuf, i32> {
+        type SetNumber = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+        type SetPointer = unsafe extern "system" fn(*mut c_void, *const c_void) -> i32;
+        type GetNumber = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+        type GetObject = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+        type GetName = unsafe extern "system" fn(*mut c_void, u32, *mut *mut u16) -> i32;
+        let check = |code: i32| if code < 0 { Err(code) } else { Ok(()) };
+
+        // The numbers are the positions in IFileOpenDialog and IShellItem.
         unsafe {
-            let pidl = SHBrowseForFolderW(&mut info);
-            if pidl.is_null() {
-                return None;
+            let mut raw = null_mut();
+            check(CoCreateInstance(
+                &CLSID_FILE_OPEN_DIALOG,
+                null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_FILE_OPEN_DIALOG,
+                &mut raw,
+            ))?;
+            let dialog = Com(raw);
+
+            let mut options = 0u32;
+            check(dialog.method::<GetNumber>(10)(dialog.0, &mut options))?;
+            options |=
+                FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR;
+            check(dialog.method::<SetNumber>(9)(dialog.0, options))?;
+
+            // Only for looks and comfort, so it does not matter if one fails.
+            let title = wide(title);
+            let button = wide(button);
+            dialog.method::<SetPointer>(24)(dialog.0, remember as *const Guid as *const c_void);
+            dialog.method::<SetPointer>(17)(dialog.0, title.as_ptr() as *const c_void);
+            dialog.method::<SetPointer>(18)(dialog.0, button.as_ptr() as *const c_void);
+            if let Some(start) = start.filter(|path| path.is_dir()) {
+                let path = wide_os(start.as_os_str());
+                let mut raw = null_mut();
+                if SHCreateItemFromParsingName(path.as_ptr(), null_mut(), &IID_SHELL_ITEM, &mut raw) >= 0 {
+                    let folder = Com(raw);
+                    dialog.method::<SetPointer>(12)(dialog.0, folder.0);
+                }
             }
-            let mut path = vec![0u16; 1024];
-            let found = SHGetPathFromIDListW(pidl, path.as_mut_ptr());
-            CoTaskMemFree(pidl);
-            if found == 0 {
-                return None;
-            }
-            path_from_buffer(&path)
+
+            check(dialog.method::<SetPointer>(3)(dialog.0, owner))?;
+            let mut raw = null_mut();
+            check(dialog.method::<GetObject>(20)(dialog.0, &mut raw))?;
+            let chosen = Com(raw);
+            let mut name: *mut u16 = null_mut();
+            check(chosen.method::<GetName>(5)(chosen.0, SIGDN_FILESYSPATH, &mut name))?;
+            let length = (0..).take_while(|&i| *name.add(i) != 0).count();
+            let path = OsString::from_wide(std::slice::from_raw_parts(name, length));
+            CoTaskMemFree(name as *mut c_void);
+            Ok(PathBuf::from(path))
         }
     }
 
@@ -6929,7 +7028,15 @@ mod gui {
             Some(ui) => ui,
             None => return,
         };
-        let path = match pick_input_folder(owner) {
+        // Start at the current choice (for a single video: where it is).
+        let start = STATE.with(|state| state.borrow().input.clone()).and_then(|path| {
+            if path.is_dir() {
+                Some(path)
+            } else {
+                path.parent().map(Path::to_path_buf)
+            }
+        });
+        let path = match pick_input_folder(owner, start.as_deref()) {
             Some(path) => path,
             None => return,
         };
@@ -6942,7 +7049,8 @@ mod gui {
             Some(ui) => ui,
             None => return,
         };
-        let path = match pick_folder(owner) {
+        let start = STATE.with(|state| state.borrow().folder.clone());
+        let path = match pick_folder(owner, start.as_deref()) {
             Some(path) => path,
             None => return,
         };
