@@ -37,7 +37,9 @@ fn decode_errors(path: &Path, seek: Option<f64>) -> String {
     let result = command
         .arg("-i")
         .arg(path)
-        .args(["-map", "0:v:0", "-f", "null", "-"])
+        // Every picture at exactly its own time, also if the frame rate changes.
+        .args(["-map", "0:v:0", "-fps_mode", "passthrough", "-enc_time_base", "1:90000"])
+        .args(["-f", "null", "-"])
         .output()
         .unwrap();
     String::from_utf8_lossy(&result.stderr).into_owned()
@@ -154,7 +156,7 @@ fn a_combined_mp4_plays_to_the_end_when_the_first_video_is_an_mkv() {
     let codec = "-t 4 -c:v libx264 -bf 2 -g 25 -c:a aac";
     ffmpeg(&format!("{PICTURE} {NOISE} {codec}"), &dir.0.join("in/a.mkv"));
     ffmpeg(&format!("{PICTURE} {NOISE} {codec}"), &dir.0.join("in/b.mp4"));
-    let done = shuffle_folder(&dir.0.join("in"), 1.0, FolderOutput::Folder(&dir.0.join("out")), Some(1), false).unwrap();
+    let done = shuffle_folder(&dir.0.join("in"), 1.0, FolderOutput::Folder(&dir.0.join("out")), Some(1), Convert::Never).unwrap();
     assert_eq!(frame_count(&done.path), 200);
 }
 
@@ -195,7 +197,7 @@ fn rotated_clips_keep_their_shape_and_stand_upright() {
         &dir.0.join("in/b.mp4"),
     );
     ffmpeg(&format!("-f lavfi -i color=white:s=1280x720:r=25 {codec}"), &dir.0.join("in/a.mp4"));
-    let done = shuffle_folder(&dir.0.join("in"), 1.0, FolderOutput::Folder(&dir.0.join("out")), Some(1), true).unwrap();
+    let done = shuffle_folder(&dir.0.join("in"), 1.0, FolderOutput::Folder(&dir.0.join("out")), Some(1), Convert::WhenNeeded).unwrap();
     assert_eq!(probe(&done.path, "width,height"), "1920,1080");
     let mut seen: Vec<(usize, usize)> = (0..6).map(|i| lit_area(&done.path, i as f64 + 0.5)).collect();
     seen.sort_unstable();
@@ -215,7 +217,7 @@ fn clips_that_are_all_rotated_alike_are_not_converted() {
             &dir.0.join(format!("in/{name}.mp4")),
         );
     }
-    let done = shuffle_folder(&dir.0.join("in"), 1.0, FolderOutput::Folder(&dir.0.join("out")), Some(1), true).unwrap();
+    let done = shuffle_folder(&dir.0.join("in"), 1.0, FolderOutput::Folder(&dir.0.join("out")), Some(1), Convert::WhenNeeded).unwrap();
     assert_eq!(probe(&done.path, "width,height"), "640,360");
     assert_eq!(frame_count(&done.path), 150);
 }
@@ -231,7 +233,7 @@ fn pixels_that_are_not_square_are_shown_at_the_right_shape() {
             &dir.0.join(format!("in/{name}.mp4")),
         );
     }
-    let done = shuffle_folder(&dir.0.join("in"), 1.0, FolderOutput::Folder(&dir.0.join("out")), Some(1), true).unwrap();
+    let done = shuffle_folder(&dir.0.join("in"), 1.0, FolderOutput::Folder(&dir.0.join("out")), Some(1), Convert::WhenNeeded).unwrap();
     assert_eq!(lit_area(&done.path, 0.5), (1024, 576));
 }
 
@@ -291,7 +293,7 @@ fn a_combined_mkv_can_be_played_from_anywhere() {
         &format!("{PICTURE} -t 8 -c:v libx264 -g 25 -profile:v baseline -refs 1"),
         &dir.0.join("in/b.mkv"),
     );
-    let done = shuffle_folder(&dir.0.join("in"), 3.0, FolderOutput::Folder(&dir.0.join("out")), Some(1), false).unwrap();
+    let done = shuffle_folder(&dir.0.join("in"), 3.0, FolderOutput::Folder(&dir.0.join("out")), Some(1), Convert::Never).unwrap();
     assert_eq!(done.path.extension().unwrap(), "mkv");
     assert_eq!(decode_errors(&done.path, None), "");
     for second in 1..15 {
@@ -310,7 +312,7 @@ fn cancelling_stops_ffmpeg_and_leaves_nothing_behind() {
         let (job, out) = (Arc::clone(&job), out.clone());
         std::thread::spawn(move || {
             set_job(job);
-            shuffle_folder(&input, 1.0, FolderOutput::Folder(&out), Some(1), true)
+            shuffle_folder(&input, 1.0, FolderOutput::Folder(&out), Some(1), Convert::WhenNeeded)
                 .err()
                 .map_or(false, |error| error.downcast_ref::<Cancelled>().is_some())
         })
@@ -341,7 +343,7 @@ fn mp4_clips_with_other_settings_play_as_one_video() {
         &dir.0.join("in/b.mp4"),
     );
     let out = dir.0.join("out");
-    let done = shuffle_folder(&dir.0.join("in"), 1.7, FolderOutput::Folder(&out), Some(1), false).unwrap();
+    let done = shuffle_folder(&dir.0.join("in"), 1.7, FolderOutput::Folder(&out), Some(1), Convert::Never).unwrap();
     assert_eq!(done.path.extension().unwrap(), "mp4");
     let (_, tracks) = load(&done.path);
     assert_eq!(split_stsd(&tracks[0].stsd).unwrap().len(), 1);
@@ -366,10 +368,56 @@ fn converted_webm_videos_are_not_called_webm() {
         );
     }
     let out = dir.0.join("out");
-    let done = shuffle_folder(&dir.0.join("in"), 1.0, FolderOutput::Folder(&out), Some(1), true).unwrap();
+    let done = shuffle_folder(&dir.0.join("in"), 1.0, FolderOutput::Folder(&out), Some(1), Convert::WhenNeeded).unwrap();
     assert_eq!(probe(&done.path, "codec_name"), "h264");
     assert_eq!(done.path.extension().unwrap(), "mkv");
     // Left at their own size they are still WebM.
-    let done = shuffle_folder(&dir.0.join("in"), 1.0, FolderOutput::Folder(&out), Some(1), false).unwrap();
+    let done = shuffle_folder(&dir.0.join("in"), 1.0, FolderOutput::Folder(&out), Some(1), Convert::Never).unwrap();
     assert_eq!(done.path.extension().unwrap(), "webm");
+}
+
+/// Two recordings with nothing in common: codec, size, frame rate, colour
+/// range, sound. With smooth joins they become one even stream.
+#[test]
+#[ignore = "needs FFmpeg"]
+fn smooth_joins_make_one_even_video_out_of_unlike_ones() {
+    let dir = work_folder("smooth");
+    ffmpeg(
+        "-f lavfi -i testsrc2=s=1920x1080:r=60 -f lavfi -i sine=r=48000 -t 8 -vf scale=out_range=full,format=yuvj420p \
+         -c:v libx264 -preset ultrafast -bf 0 -g 120 -c:a aac",
+        &dir.0.join("in/a.mp4"),
+    );
+    ffmpeg(
+        "-f lavfi -i testsrc2=s=512x512:r=30 -f lavfi -i sine=r=44100 -t 8 -c:v libx265 -preset ultrafast \
+         -x265-params log-level=none -tag:v hvc1 -c:a aac -ac 1",
+        &dir.0.join("in/b.mp4"),
+    );
+    let out = dir.0.join("out");
+    let done = shuffle_folder(&dir.0.join("in"), 2.0, FolderOutput::Folder(&out), Some(1), Convert::Everything).unwrap();
+    assert_eq!(done.path.extension().unwrap(), "mp4");
+    assert_eq!(decode_errors(&done.path, None), "");
+    assert_eq!(probe(&done.path, "width,height,color_range"), "1920,1080,tv");
+    assert_eq!(frame_count(&done.path), 8 * 60 + 8 * 30);
+    let (_, tracks) = load(&done.path);
+    let mut shown: Vec<i64> = tracks[0]
+        .samples
+        .iter()
+        .zip(&tracks[0].dts)
+        .map(|(s, &t)| t as i64 + s.cts as i32 as i64)
+        .collect();
+    shown.sort_unstable();
+    // No two pictures at once and no hole, whatever the frame rate.
+    let ms = |ticks: i64| ticks * 1000 / tracks[0].timescale as i64;
+    assert!(shown.windows(2).all(|w| (15..=51).contains(&ms(w[1] - w[0]))), "{shown:?}");
+    assert_eq!(split_stsd(&tracks[0].stsd).unwrap().len(), 1);
+    assert_eq!(split_stsd(&tracks[1].stsd).unwrap().len(), 1);
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+    assert_eq!(done.notes.len(), 1, "{:?}", done.notes);
+
+    // A single video works the same way.
+    let output = out.join("one.mp4");
+    shuffle_video_smoothly(&dir.0.join("in/b.mp4"), 2.0, &output, Some(1)).unwrap();
+    assert_eq!(decode_errors(&output, None), "");
+    assert_eq!(probe(&output, "width,height"), "512,512");
+    assert_eq!(frame_count(&output), 240);
 }

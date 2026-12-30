@@ -1,6 +1,6 @@
 [package]
 name = "pureshuffler"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
 description = "Pure-Rust MP4 shuffler: cuts a video at keyframes, shuffles the chunks and rewrites the file without FFmpeg and without re-encoding"
 
