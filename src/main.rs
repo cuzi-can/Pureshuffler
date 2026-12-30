@@ -1186,19 +1186,28 @@ fn mkv_nal_layout(m: &MkvTrack) -> Option<NalLayout> {
 
 /// The NAL layout of one MP4 video sample entry, from its `avcC` / `hvcC` box.
 fn entry_nal_layout(entry: &[u8]) -> Option<NalLayout> {
+    let (config, hevc) = entry_config(entry)?;
+    NalLayout::new(config, hevc)
+}
+
+/// The codec setup in a video sample entry, and whether it is H.265.
+fn entry_config(entry: &[u8]) -> Option<(&[u8], bool)> {
+    match entry_child(entry, b"avcC") {
+        Some(config) => Some((config, false)),
+        None => entry_child(entry, b"hvcC").map(|config| (config, true)),
+    }
+}
+
+/// The payload of a box inside a video sample entry.
+fn entry_child<'a>(entry: &'a [u8], typ: &FourCC) -> Option<&'a [u8]> {
     let mut pos = 86usize;
     loop {
         let size = u32_at(entry, pos).ok()? as usize;
         let body = entry.get(pos.checked_add(8)?..pos.checked_add(size)?)?;
-        let hevc = match &entry[pos + 4..pos + 8] {
-            b"avcC" => false,
-            b"hvcC" => true,
-            _ => {
-                pos += size;
-                continue;
-            }
-        };
-        return NalLayout::new(body, hevc);
+        if &entry[pos + 4..pos + 8] == typ {
+            return Some(body);
+        }
+        pos += size;
     }
 }
 
@@ -1391,9 +1400,74 @@ impl Tables {
     }
 }
 
+/// How far sound may be off its place before it is moved back there, which can
+/// be heard. Less than this is corrected by using a sound frame more or less.
+fn sound_tolerance(track: &Track, first: usize) -> u64 {
+    (track.samples[first].dur as u64 * 4).max(track.timescale as u64 / 20)
+}
+
+/// How much later than the picture the sound of a chunk starts (track ticks).
+/// Less than a frame is just where the cut happened to land.
+fn sound_lateness(tracks: &[Track], plan: &Plan, ti: usize, seg: usize, first: usize) -> u64 {
+    let (video, track) = (&tracks[0], &tracks[ti]);
+    let from = video.dts[plan.ranges[0][seg].0] + plan.leading_ticks(video, seg);
+    let from = rescale_u64(from, video.timescale, track.timescale);
+    let late = track.dts[first].saturating_sub(from);
+    if late <= track.samples[first].dur as u64 {
+        0
+    } else {
+        late
+    }
+}
+
+/// Choose the sound frames of every chunk so that, in the new order, the sound
+/// runs on without a gap or overlap. A chunk's sound ends where its picture
+/// does to within half a frame; what is missing or too much there is made up
+/// for by the next chunk, so nothing adds up over many joins.
+fn fit_sound(tracks: &[Track], plan: &mut Plan, order: &[usize]) {
+    let video = &tracks[0];
+    for ti in 1..tracks.len() {
+        let track = &tracks[ti];
+        let place = |ticks: u64| rescale_u64(ticks, video.timescale, track.timescale);
+        let mut clock = 0u64;
+        let mut shown = 0u64;
+        for &seg in order {
+            let start = place(shown);
+            shown += plan
+                .samples(0, seg)
+                .map(|k| video.samples[k].dur as u64)
+                .sum::<u64>();
+            let end = place(shown);
+            let (first, last) = plan.ranges[ti][seg];
+            if first >= last {
+                continue;
+            }
+            let wanted = start + sound_lateness(tracks, plan, ti, seg, first);
+            if clock.abs_diff(wanted) > sound_tolerance(track, first) {
+                clock = wanted;
+            }
+            let mut next = first;
+            while next < track.samples.len() {
+                let length = track.samples[next].dur as u64;
+                if clock + length / 2 >= end {
+                    break;
+                }
+                clock += length;
+                next += 1;
+            }
+            plan.ranges[ti][seg] = (first, next);
+        }
+    }
+}
+
 /// Lay out the new file: for every segment in the new order, one chunk per
 /// track. Returns the per-track tables and the total mdat payload size.
-fn build_tables(tracks: &[Track], plan: &Plan, order: &[usize]) -> (Vec<Tables>, u64) {
+fn build_tables(
+    tracks: &[Track],
+    plan: &Plan,
+    order: &[usize],
+    switch: Option<&ParamSwitch>,
+) -> (Vec<Tables>, u64) {
     let mut tables: Vec<Tables> = tracks.iter().map(|_| Tables::default()).collect();
     let mut cursor: u64 = 0;
     let video = &tracks[0];
@@ -1409,19 +1483,13 @@ fn build_tables(tracks: &[Track], plan: &Plan, order: &[usize]) -> (Vec<Tables>,
             let table = &mut tables[ti];
             let (s, e) = plan.ranges[ti][seg];
             if ti > 0 && s < e {
-                // Sound that only starts later in the chunk still does so;
-                // less than a frame is just where the cut happened to land.
-                let from = rescale_u64(
-                    video.dts[plan.ranges[0][seg].0] + leading,
-                    video.timescale,
-                    track.timescale,
-                );
-                let mut late = track.dts[s].saturating_sub(from);
-                if late <= track.samples[s].dur as u64 {
-                    late = 0;
-                }
+                // Normally `fit_sound` made it fit already. If there was no
+                // sound for a while it has to be moved.
                 let start = rescale_u64(chunk_start, video.timescale, track.timescale);
-                table.align(&mut clocks[ti], start + late);
+                let wanted = start + sound_lateness(tracks, plan, ti, seg, s);
+                if clocks[ti].abs_diff(wanted) > sound_tolerance(track, s) {
+                    table.align(&mut clocks[ti], wanted);
+                }
             }
 
             let mut run: Option<(u32, u32)> = None; // (samples, description)
@@ -1435,7 +1503,11 @@ fn build_tables(tracks: &[Track], plan: &Plan, order: &[usize]) -> (Vec<Tables>,
                         Some((1, sample.desc))
                     }
                 };
-                cursor += sample.size as u64;
+                let sets = switch
+                    .filter(|_| ti == 0 && sample.sync)
+                    .map_or(0, |switch| switch.sets_for(sample).len() as u32);
+                let size = sample.size + sets;
+                cursor += size as u64;
                 clocks[ti] += sample.dur as u64;
                 table.durations.push(sample.dur);
                 if track.has_ctts {
@@ -1450,7 +1522,7 @@ fn build_tables(tracks: &[Track], plan: &Plan, order: &[usize]) -> (Vec<Tables>,
                     };
                     table.ctts.push(cts);
                 }
-                table.sizes.push(sample.size);
+                table.sizes.push(size);
                 if sample.sync {
                     table.sync.push(table.sizes.len() as u32);
                 }
@@ -1462,7 +1534,9 @@ fn build_tables(tracks: &[Track], plan: &Plan, order: &[usize]) -> (Vec<Tables>,
     for ti in 1..tracks.len() {
         if !tables[ti].durations.is_empty() {
             let wanted = rescale_u64(end, video.timescale, tracks[ti].timescale);
-            tables[ti].align(&mut clocks[ti], wanted);
+            if clocks[ti].abs_diff(wanted) > sound_tolerance(&tracks[ti], 0) {
+                tables[ti].align(&mut clocks[ti], wanted);
+            }
         }
     }
     (tables, cursor)
@@ -1769,6 +1843,7 @@ fn write_output<R: Read + Seek>(
     plan: &Plan,
     order: &[usize],
     cuts: Option<&CutPoints>,
+    switch: Option<&ParamSwitch>,
 ) -> AppResult<()> {
     let file = File::create(part)
         .map_err(|e| BoxError::from(format!("Could not create {}: {e}", part.display())))?;
@@ -1796,21 +1871,43 @@ fn write_output<R: Read + Seek>(
     for &seg in order {
         check_cancelled()?;
         for (ti, track) in tracks.iter().enumerate() {
-            let (mut s, e) = plan.ranges[ti][seg];
+            let (s, e) = plan.ranges[ti][seg];
             if ti == 0 {
                 // The keyframe, then whatever follows the leading pictures.
-                let first = &track.samples[s];
-                let mut frame = vec![0u8; first.size as usize];
-                input
-                    .seek(SeekFrom::Start(first.offset))
-                    .and_then(|_| input.read_exact(&mut frame))
-                    .map_err(copy_failed)?;
-                if let Some(cuts) = cuts.filter(|cuts| cuts.to_bla[s]) {
-                    cuts.relabel(first, &mut frame);
+                let start = s;
+                let mut next = s;
+                while next < e {
+                    let sample = &track.samples[next];
+                    let mut frame = vec![0u8; sample.size as usize];
+                    input
+                        .seek(SeekFrom::Start(sample.offset))
+                        .and_then(|_| input.read_exact(&mut frame))
+                        .map_err(copy_failed)?;
+                    if let Some(cuts) = cuts.filter(|cuts| next == start && cuts.to_bla[start]) {
+                        cuts.relabel(sample, &mut frame);
+                    }
+                    if let Some(switch) = switch.filter(|_| sample.sync) {
+                        let at = switch.insert_at(&frame);
+                        let sets = switch.sets_for(sample);
+                        frame.splice(at..at, sets.iter().copied());
+                    }
+                    out.write_all(&frame)?;
+                    written += frame.len() as u64;
+                    let mut rest = next + 1;
+                    if next == start {
+                        rest += plan.leading[seg];
+                    }
+                    // Up to the next keyframe that needs its settings (if any)
+                    // everything is copied as it is.
+                    next = match switch {
+                        Some(_) => (rest..e).find(|&k| track.samples[k].sync).unwrap_or(e),
+                        None => e,
+                    };
+                    let samples = &track.samples[rest..next];
+                    copy_samples(input, samples, &mut out, &mut buffer).map_err(copy_failed)?;
+                    written += samples.iter().map(|x| x.size as u64).sum::<u64>();
                 }
-                out.write_all(&frame)?;
-                written += first.size as u64;
-                s += 1 + plan.leading[seg];
+                continue;
             }
             let samples = &track.samples[s..e];
             copy_samples(input, samples, &mut out, &mut buffer).map_err(copy_failed)?;
@@ -3013,6 +3110,11 @@ struct ParamSwitch {
 }
 
 impl ParamSwitch {
+    /// The parameter sets that belong to a frame.
+    fn sets_for(&self, sample: &Sample) -> &[u8] {
+        &self.sets[self.clip_of(sample.offset)]
+    }
+
     fn clip_of(&self, offset: u64) -> usize {
         self.bases
             .partition_point(|&base| base <= offset)
@@ -3064,10 +3166,8 @@ fn nal_length_size(m: &MkvTrack) -> Option<usize> {
 
 /// The parameter sets in a video's codec setup (`avcC` / `hvcC`), as NAL units
 /// with a length prefix, ready to be written into the stream.
-fn parameter_sets(m: &MkvTrack) -> Option<Vec<u8>> {
-    let hevc = in_band_codec(&m.codec)?;
-    let length_size = nal_length_size(m)?;
-    let data = &m.private;
+fn parameter_sets(data: &[u8], hevc: bool) -> Option<Vec<u8>> {
+    let length_size = (data.get(if hevc { 21 } else { 4 })? & 3) as usize + 1;
     let mut out = Vec::new();
     let mut push = |nal: &[u8]| -> Option<()> {
         if length_size < 4 && nal.len() >> (8 * length_size) != 0 {
@@ -3780,7 +3880,7 @@ fn shuffle_video(
         load_mp4(&mut file, file_len)?
     };
 
-    finish_mp4(file, ftyp_payload, moov_children, tracks, skipped, &output, chunk, seed)
+    finish_mp4(file, ftyp_payload, moov_children, tracks, skipped, &output, chunk, seed, None)
 }
 
 /// Everything after reading an MP4-style movie: cut the tracks into chunks,
@@ -3797,6 +3897,7 @@ fn finish_mp4<R: Read + Seek>(
     output: &Path,
     chunk: f64,
     seed: Option<u64>,
+    switch: Option<&ParamSwitch>,
 ) -> AppResult<PathBuf> {
     let keyframes = tracks[0].samples.iter().filter(|s| s.sync).count();
     let total_ticks = tracks[0].dts.last().copied().unwrap_or(0)
@@ -3824,7 +3925,7 @@ fn finish_mp4<R: Read + Seek>(
         .collect();
     let cuts = clean_cut_points(&mut source, layouts, &tracks[0])?;
     let allowed = usable_keyframes(cuts.as_ref(), &tracks[0]);
-    let plan = plan_segments(&tracks, chunk, allowed);
+    let mut plan = plan_segments(&tracks, chunk, allowed);
     if plan.segments < 2 {
         return Err(format!(
             "Could not split this video into at least two chunks. Cuts can only land on \
@@ -3837,6 +3938,7 @@ fn finish_mp4<R: Read + Seek>(
 
     let mut order = shuffle_segments((0..plan.segments).collect::<Vec<usize>>(), seed)?;
     separate_clashing_chunks(&mut source, &tracks[0], &plan, cuts.as_ref(), &mut order)?;
+    fit_sound(&tracks, &mut plan, &order);
     let order_text = order
         .iter()
         .map(|seg| format!("{seg:06}"))
@@ -3847,7 +3949,7 @@ fn finish_mp4<R: Read + Seek>(
     report_chunk_lengths(&tracks[0], &plan, chunk);
     report_left_out(plan.leading.iter().sum());
 
-    let (tables, payload) = build_tables(&tracks, &plan, &order);
+    let (tables, payload) = build_tables(&tracks, &plan, &order, switch);
 
     let ftyp_payload = ftyp_payload.unwrap_or_else(default_ftyp_payload);
     let mut ftyp_box = Vec::new();
@@ -3893,6 +3995,7 @@ fn finish_mp4<R: Read + Seek>(
         &plan,
         &order,
         cuts.as_ref(),
+        switch,
     ) {
         let _ = fs::remove_file(&part);
         return Err(error);
@@ -3926,6 +4029,10 @@ const VIDEO_EXTENSIONS: [&str; 5] = ["mp4", "m4v", "mov", "mkv", "webm"];
 
 const CUT_SHORT: &str = "The file is cut short (it was probably not copied or downloaded \
      completely). Only the part that is there was used.";
+
+const SETTINGS_IN_STREAM: &str = "The videos do not all use the same codec settings (the same \
+     picture size, but different encoder settings). Each clip's settings are written into the \
+     video stream where it starts, so the player switches by itself and keeps playing as one video.";
 
 /// What a finished run reports back.
 #[allow(dead_code)] // `videos` is only shown by the Windows window
@@ -4816,6 +4923,8 @@ fn combine_slot(
     let mut canon: Vec<Vec<u8>> = Vec::new();
     let mut samples: Vec<Sample> = Vec::new();
     let mut starts: Vec<u64> = Vec::with_capacity(movies.len() + 1);
+    // Index of the first sample of every video.
+    let mut firsts: Vec<usize> = Vec::with_capacity(movies.len());
     let mut clock = 0u64;
     let mut any_ctts = false;
     let mut any_stss = false;
@@ -4860,6 +4969,7 @@ fn combine_slot(
         let signed_here = track.has_ctts && track.ctts_header[0] == 1;
 
         starts.push(clock);
+        firsts.push(samples.len());
         let first_sample = samples.len();
         let mut source_end: u128 = 0;
         let mut written = 0u64;
@@ -4905,11 +5015,15 @@ fn combine_slot(
             return Err(format!("{} has no usable samples.", movie.name).into());
         }
         if let Some(limit) = target {
-            // The sound is shorter (a gap) or a little longer (trimmed) than the
-            // picture: the last sample takes up the difference.
+            // The sound is shorter (a gap) or a little longer than the picture:
+            // the last sample takes up the difference. Less than one frame is
+            // left alone, because a player plays a whole frame anyway; only the
+            // next video's place in `dts` counts (see `fit_sound`).
             let last = samples.last_mut().ok_or(CORRUPT)?;
-            let fixed = last.dur as i64 + (limit as i64 - written as i64);
-            last.dur = fixed.clamp(1, u32::MAX as i64) as u32;
+            let missing = limit as i64 - written as i64;
+            if missing.unsigned_abs() > last.dur as u64 {
+                last.dur = (last.dur as i64 + missing).clamp(1, u32::MAX as i64) as u32;
+            }
             written = limit;
         }
 
@@ -4952,10 +5066,15 @@ fn combine_slot(
         };
     }
     let mut dts = Vec::with_capacity(samples.len());
-    let mut at = 0u64;
-    for sample in &samples {
-        dts.push(at);
-        at += sample.dur as u64;
+    for (index, &first) in firsts.iter().enumerate() {
+        let end = firsts.get(index + 1).copied().unwrap_or(samples.len());
+        let mut at = starts[index];
+        for sample in &samples[first..end] {
+            // The whole track stays in order, also where a video's last frame
+            // of sound reaches into the next video.
+            dts.push(at.min(starts[index + 1]));
+            at += sample.dur as u64;
+        }
     }
     let mut stsd = vec![0u8; 4];
     push_u32(&mut stsd, entries.len() as u32);
@@ -5074,7 +5193,8 @@ fn patch_movie_durations(template: &mut [Mp4Box], tracks: &[Track]) {
             Some(track) => track,
             None => continue,
         };
-        let total: u64 = track.samples.iter().map(|s| s.dur as u64).sum();
+        let total = track.dts.last().copied().unwrap_or(0)
+            + track.samples.last().map_or(0, |s| s.dur as u64);
         let in_movie = rescale_u64(total, track.timescale, movie_scale);
         movie_end = movie_end.max(in_movie);
         let kids = match &mut b.body {
@@ -5133,13 +5253,66 @@ fn describe_sizes(entries: &[Vec<u8>]) -> Option<String> {
     )
 }
 
-/// Join the videos into one MP4-style movie. Returns the same things as
-/// `load_mp4`: the `ftyp` payload, the `moov` template, the tracks (video first)
-/// and the number of tracks that were left out.
+/// The `ftyp` payload, the `moov` template, the tracks (video first) and the
+/// number of tracks that were left out, all as from `load_mp4`; then the
+/// settings to write into the video stream, if the videos need that.
+type CombinedMovie = (
+    Option<Vec<u8>>,
+    Vec<Mp4Box>,
+    Vec<Track>,
+    usize,
+    Option<ParamSwitch>,
+);
+
+/// Videos of the same codec and picture size that only differ in their encoder
+/// settings can share one sample description; every video's own settings then go
+/// into the stream (see `ParamSwitch`). With a description each, VLC restarts
+/// its decoder at every join between them: the picture hangs, sound drops out
+/// and pictures that come too late are skipped.
+///
+/// `None` if the videos are too different for that (or if there is no need).
+fn share_description(movies: &[LoadedMovie], entries: &[Vec<u8>]) -> Option<ParamSwitch> {
+    if entries.len() < 2 {
+        return None;
+    }
+    let mut shared: Option<(ParamSwitch, Vec<u8>)> = None;
+    for movie in movies {
+        let own = split_stsd(&movie.tracks[0].stsd).ok()?;
+        let entry = match own.as_slice() {
+            [entry] => entry,
+            _ => return None,
+        };
+        let (config, hevc) = entry_config(entry)?;
+        let length_size = NalLayout::new(config, hevc)?.length_size;
+        // Everything that has to be the same: picture size and pixel shape.
+        let mut shape = entry.get(32..36)?.to_vec();
+        shape.extend(entry_child(entry, b"pasp").filter(|p| p.len() == 8).map_or_else(
+            || vec![1, 1],
+            |p| if p[..4] == p[4..] { vec![1, 1] } else { p.to_vec() },
+        ));
+        let (switch, first_shape) = shared.get_or_insert_with(|| {
+            let switch = ParamSwitch {
+                hevc,
+                length_size,
+                bases: Vec::new(),
+                sets: Vec::new(),
+            };
+            (switch, shape.clone())
+        });
+        if switch.hevc != hevc || switch.length_size != length_size || *first_shape != shape {
+            return None;
+        }
+        switch.bases.push(movie.base);
+        switch.sets.push(parameter_sets(config, hevc)?);
+    }
+    shared.map(|(switch, _)| switch)
+}
+
+/// Join the videos into one MP4-style movie.
 fn combine_movies(
     movies: Vec<LoadedMovie>,
     notes: &mut Vec<String>,
-) -> AppResult<(Option<Vec<u8>>, Vec<Mp4Box>, Vec<Track>, usize)> {
+) -> AppResult<CombinedMovie> {
     let wanted = movies[0].tracks.len();
     if movies.iter().any(|m| m.tracks.len() != wanted) {
         let with_sound = |m: &&LoadedMovie| m.tracks.len() > 1;
@@ -5163,7 +5336,18 @@ fn combine_movies(
         .into());
     }
 
-    let video = combine_slot(&movies, 0, None)?;
+    let mut video = combine_slot(&movies, 0, None)?;
+    let switch = share_description(&movies, &video.entries);
+    if switch.is_some() {
+        video.entries.truncate(1);
+        video.track.stsd = vec![0u8; 4];
+        push_u32(&mut video.track.stsd, 1);
+        video.track.stsd.extend_from_slice(&video.entries[0]);
+        for sample in video.track.samples.iter_mut() {
+            sample.desc = 1;
+        }
+        notes.push(String::from(SETTINGS_IN_STREAM));
+    }
     let mut tracks = vec![video.track];
     let mut audio_entries: Vec<Vec<Vec<u8>>> = Vec::new();
     for slot in 1..wanted {
@@ -5185,8 +5369,8 @@ fn combine_movies(
         notes.push(String::from(
             "Some videos use different video codec settings than the first one. They were joined \
              anyway and each keeps its own settings, but a player may start the picture over \
-             where the settings change (VLC treats that like opening a new video). Combining \
-             MKV files of the same picture size avoids this.",
+             where the settings change (VLC treats that like opening a new video). Videos that \
+             all use the same codec (for example H.264) avoid this.",
         ));
     }
     if audio_entries.iter().any(|entries| entries.len() > 1) {
@@ -5206,7 +5390,7 @@ fn combine_movies(
     }
     let mut template = movies.swap_remove(0).moov;
     patch_movie_durations(&mut template, &tracks);
-    Ok((ftyp, template, tracks, skipped))
+    Ok((ftyp, template, tracks, skipped, switch))
 }
 
 // ----- Combining Matroska files --------------------------------------------------
@@ -5342,7 +5526,7 @@ fn combine_matroska(
         };
         let mut sets: Vec<Vec<u8>> = Vec::new();
         for (i, (_, tracks)) in parts.iter().enumerate() {
-            match parameter_sets(&tracks[0]) {
+            match parameter_sets(&tracks[0].private, hevc) {
                 Some(bytes) => sets.push(bytes),
                 None => {
                     return Ok(Err(format!(
@@ -5965,13 +6149,7 @@ fn join_and_shuffle(
                 println!("Output:   {}", target.display());
                 println!("Format:   Matroska/WebM (all audio tracks are kept)");
                 if switch.is_some() {
-                    let note = String::from(
-                        "The videos do not all use the same codec settings (the same picture size, \
-                         but different encoder settings). Each clip's settings are written into the \
-                         video stream where it starts, so the player switches by itself and keeps \
-                         playing as one video.",
-                    );
-                    notes.push(note);
+                    notes.push(String::from(SETTINGS_IN_STREAM));
                 }
                 let mut source = MultiSource::new();
                 for o in opened {
@@ -6060,7 +6238,7 @@ fn join_and_shuffle(
             None,
         ));
     }
-    let (ftyp, moov, tracks, skipped) = combine_movies(movies, &mut notes)?;
+    let (ftyp, moov, tracks, skipped, switch) = combine_movies(movies, &mut notes)?;
     let target = result_path("mp4")?;
     check_output(&target)?;
     println!("Output:   {}", target.display());
@@ -6068,7 +6246,7 @@ fn join_and_shuffle(
     for o in opened {
         source.add(o.path, o.len);
     }
-    let path = finish_mp4(source, ftyp, moov, tracks, skipped, &target, chunk, seed)?;
+    let path = finish_mp4(source, ftyp, moov, tracks, skipped, &target, chunk, seed, switch.as_ref())?;
     Ok(ShuffleOutcome {
         path,
         videos: count,
@@ -8421,8 +8599,10 @@ mod tests {
         let audio = combine_slot(&movies, 1, Some((&video.starts, 1000))).unwrap();
         // Each video's sound adds up to exactly the length of its picture (160).
         assert_eq!(audio.starts, vec![0, 160, 320]);
-        let total: u64 = audio.track.samples.iter().map(|s| s.dur as u64).sum();
-        assert_eq!(total, 320);
+        assert_eq!(audio.track.dts, vec![0, 50, 100, 150, 160, 210, 250, 280]);
+        // The frames themselves keep their length: less than one is no gap.
+        let durations: Vec<u32> = audio.track.samples.iter().map(|s| s.dur).collect();
+        assert_eq!(durations, vec![50, 50, 50, 40, 50, 40, 30, 15 + 25]);
     }
 
     #[test]
@@ -8805,7 +8985,7 @@ mod tests {
         let mut avcc = vec![1, 0x64, 0, 0x1F, 0xFF, 0xE1, 0, 3, 0x67, 1, 2, 2];
         avcc.extend_from_slice(&[0, 2, 0x68, 9, 0, 1, 0x68]);
         let mut track = test_mkv_track("V_MPEG4/ISO/AVC", avcc);
-        let sets = parameter_sets(&track).unwrap();
+        let sets = parameter_sets(&track.private, in_band_codec(&track.codec).unwrap()).unwrap();
         assert_eq!(
             sets,
             vec![0, 0, 0, 3, 0x67, 1, 2, 0, 0, 0, 2, 0x68, 9, 0, 0, 0, 1, 0x68]
@@ -8819,12 +8999,12 @@ mod tests {
         hvcc.extend_from_slice(&[0xA1, 0, 1, 0, 3, 0x42, 1, 7]);
         track = test_mkv_track("V_MPEGH/ISO/HEVC", hvcc);
         assert_eq!(
-            parameter_sets(&track).unwrap(),
+            parameter_sets(&track.private, in_band_codec(&track.codec).unwrap()).unwrap(),
             vec![0, 0, 0, 2, 0x40, 1, 0, 0, 0, 3, 0x42, 1, 7]
         );
         // Other codecs and damaged setups give nothing.
-        assert!(parameter_sets(&test_mkv_track("V_VP9", vec![1, 2, 3])).is_none());
-        assert!(parameter_sets(&test_mkv_track("V_MPEG4/ISO/AVC", vec![1, 0, 0])).is_none());
+        assert!(in_band_codec("V_VP9").is_none());
+        assert!(parameter_sets(&[1, 0, 0], false).is_none());
     }
 
     fn test_mkv_track(codec: &str, private: Vec<u8>) -> MkvTrack {

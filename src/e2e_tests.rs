@@ -328,6 +328,33 @@ fn cancelling_stops_ffmpeg_and_leaves_nothing_behind() {
     assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
 }
 
+/// Clips with different encoder settings make one MP4 video track with one set
+/// of codec settings in its header, so a player never restarts its decoder.
+#[test]
+#[ignore = "needs FFmpeg"]
+fn mp4_clips_with_other_settings_play_as_one_video() {
+    let dir = work_folder("onetrack");
+    let codec = "-t 8 -c:v libx264 -g 25 -c:a aac";
+    ffmpeg(&format!("{PICTURE} {NOISE} {codec} -bf 2"), &dir.0.join("in/a.mp4"));
+    ffmpeg(
+        &format!("{PICTURE} {NOISE} {codec} -profile:v baseline -refs 1"),
+        &dir.0.join("in/b.mp4"),
+    );
+    let out = dir.0.join("out");
+    let done = shuffle_folder(&dir.0.join("in"), 1.7, FolderOutput::Folder(&out), Some(1), false).unwrap();
+    assert_eq!(done.path.extension().unwrap(), "mp4");
+    let (_, tracks) = load(&done.path);
+    assert_eq!(split_stsd(&tracks[0].stsd).unwrap().len(), 1);
+    assert_eq!(frame_count(&done.path), 400);
+    assert_eq!(decode_errors(&done.path, None), "");
+    for second in 1..15 {
+        assert_eq!(decode_errors(&done.path, Some(second as f64 + 0.02)), "", "from {second} s");
+    }
+    // The sound runs through: every frame keeps its full length.
+    let inside = &tracks[1].samples[..tracks[1].samples.len() - 1];
+    assert!(inside.iter().all(|s| s.dur == 1024 || s.dur == 0), "a gap in the sound");
+}
+
 #[test]
 #[ignore = "needs FFmpeg"]
 fn converted_webm_videos_are_not_called_webm() {
